@@ -593,13 +593,12 @@ def atomic_write_json(path: Path, data) -> None:
         raise
 
 
-# One pruner at a time: a process-wide lock in front of a file lock in the
-# backup dir, which restore.py also takes -- so a CLI restore never reads a
+# One pruner at a time: a process-wide lock in front of a flock on the backup
+# dir itself, which restore.py also takes -- so a CLI restore never reads a
 # chain while the bot deletes it. (flock is per open file description, so the
 # process lock is what keeps two of the bot's own servers from skipping each
 # other; without fcntl -- Windows -- only the process lock applies.)
 _PRUNE_PROCESS_LOCK = threading.Lock()
-PRUNE_LOCK_NAME = ".diamondsign.lock"
 
 
 @contextmanager
@@ -617,7 +616,9 @@ def prune_lock(backup_dir: Path, blocking: bool = False):
             fcntl = None
         if fcntl is not None:
             backup_dir.mkdir(parents=True, exist_ok=True)
-            fd = os.open(backup_dir / PRUNE_LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o644)
+            # flock the directory itself: no lock file to create, which a
+            # completely full disk (the case pruning exists for) could refuse.
+            fd = os.open(backup_dir, os.O_RDONLY)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
             except BlockingIOError:

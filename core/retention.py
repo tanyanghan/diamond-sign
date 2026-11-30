@@ -328,15 +328,18 @@ def startup_prune(server, plan, base, *, window=STARTUP_PRUNE_WINDOW,
     protect = {base} if base else set()
     while True:
         result = None
-        try:
-            still_low = plan.server_status(cfg)[0]
-        except OSError:
-            still_low = True
-        if not still_low:   # e.g. another server's prune freed the space
-            server.log.info("Start-up prune: disk no longer low, nothing to do")
-            return None
         if server.backup_lock.acquire(timeout=retry):
             try:
+                # Re-checked under the lock: another server's prune may have
+                # freed the space while we waited. Unknown -> don't delete.
+                try:
+                    still_low = plan.server_status(cfg)[0]
+                except OSError:
+                    still_low = False
+                if not still_low:
+                    server.log.info("Start-up prune: disk no longer low, "
+                                    "nothing to do")
+                    return None
                 result = server.prune_backups(extra_protect=protect)
             finally:
                 server.backup_lock.release()
@@ -414,8 +417,11 @@ def run_scheduled_full(server, progress, *, lock_wait=SCHEDULED_LOCK_WAIT):
         try:
             path = Path(server.run_backup(status_cb=progress))
         except Exception:
-            # run_backup already reported it (admin alert).
             server.log.exception("Scheduled backup failed")
+            if not server.backend.is_available():
+                # run_backup refuses before its own reporting in this case.
+                server.report("full", False, "the scheduled full backup was "
+                              f"skipped: {cfg.name} isn't running")
             return None
         progress(f"Complete: {path.name}")
         protect = {path.name} | ({base_before} if base_before else set())

@@ -416,6 +416,9 @@ def _validate_chain(server) -> None:
                        "match marker %s. Incremental backups will be skipped "
                        "until a full backup is run.",
                        server.config.name, chain_id, marker or "(missing)")
+        server.report("chain", False, "the world no longer matches its backup "
+                      "chain (replaced while the bot was off?) -- incremental "
+                      "backups are paused until /backup")
         try:
             server.save_manifest({}, chain_id="", base_full="")
         except Exception as e:

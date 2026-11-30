@@ -114,6 +114,10 @@ class Server:
         # Cleared by bot.py when another server shares this backup dir and
         # zip-name prefix: pruning would then see that server's zips as ours.
         self.retention_enabled = True
+        # The chain this process established with its last full backup. Its
+        # world is the one we just zipped, so a marker that failed to write
+        # for it is repaired rather than taken as "the world was replaced".
+        self._trusted_chain = ""
 
         # Player-facing state (populated by load_state() once the backend is set):
         # the {player_id: name} registry (backend-sourced), plus recorded
@@ -318,8 +322,10 @@ class Server:
         Returns False (logged) if it couldn't be written.
         """
         try:
-            with open(self.chain_marker_path, "w") as f:
-                f.write(chain_id)
+            tmp = self.chain_marker_path.with_name(
+                self.chain_marker_path.name + ".tmp")
+            tmp.write_text(chain_id)
+            os.replace(tmp, self.chain_marker_path)
             return True
         except Exception:
             self.log.exception("Failed to write chain marker")
@@ -691,9 +697,6 @@ class Server:
             log_mem("full:zipped", status)
             # The published name may differ (same-second clash): use it.
             final_path = finalize_backup_zip(tmp_path, final_path, log_fn=status)
-            # Dedup state only once the zip holding that sidecar exists.
-            if player_hashes is not None:
-                self.save_player_state(player_hashes)
             # CRC-verifying a Bedrock zip (many small entries) was found to
             # leave native allocator memory behind that Python's GC can't
             # reach (log_mem's object count already returns to baseline —
@@ -736,13 +739,20 @@ class Server:
             chain_id = new_chain_id(backup_dir)
             self.save_manifest(baseline, chain_id=chain_id,
                                base_full=final_path.name)
+            self._trusted_chain = chain_id
+            # Dedup state only once the new chain is the live one: with the
+            # manifest unsaved, incrementals continue the OLD chain and must
+            # not skip players whose only copy is in this standalone full.
+            if player_hashes is not None:
+                self.save_player_state(player_hashes)
             if self.write_chain_marker(chain_id):
                 self.log.info("Backup: new chain %s established (base: %s)",
                               chain_id, final_path.name)
                 self.report("chain", True)
             else:
                 self.report("chain", False, "couldn't write the chain marker "
-                            "after a full backup -- incrementals may be skipped")
+                            "after a full backup (incrementals carry on; it is "
+                            "rewritten on the next one)")
         except Exception as e:
             self.log.exception("Failed to reset incremental manifest after full backup")
             self.report("chain", False, f"couldn't record the new backup chain "
@@ -801,12 +811,24 @@ class Server:
             # clears a mismatched manifest, but on a full disk that clear can
             # fail -- extending the old chain then would mix two worlds.
             marker = self.read_chain_marker()
+            if marker != chain_id and chain_id == self._trusted_chain:
+                self.log.info("Incremental backup: rewriting the chain marker "
+                              "for chain %s", chain_id)
+                self.write_chain_marker(chain_id)
+                marker = chain_id
             if marker != chain_id:
                 self.log.warning("Incremental backup skipped: chain marker %s "
                                  "doesn't match manifest chain %s",
                                  marker or "(missing)", chain_id)
                 self.report("chain", False, "incremental backups are skipped: the "
                             "world no longer matches the backup chain -- run /backup")
+                return None
+            if not base_full or not (backup_dir / base_full).is_file():
+                self.log.warning("Incremental backup skipped: the chain's full "
+                                 "backup %s is missing", base_full or "(none)")
+                self.report("chain", False, "incremental backups are skipped: the "
+                            f"chain's full backup {base_full or '(none)'} is missing "
+                            "-- run /backup")
                 return None
             self.report("chain", True)
 

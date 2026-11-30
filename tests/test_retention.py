@@ -713,12 +713,13 @@ def test_round1_fixes():
         srv, alerts = make_server(root)
         mc = srv.config.minecraft_dir
         (mc / "level.dat").write_text("v1")
-        srv.save_manifest({}, chain_id="c1", base_full="mc_x.zip")
+        base = make_zip(srv.config.backup_dir / "mc_20261101_040000.zip")
+        srv.save_manifest({}, chain_id="c1", base_full=base.name)
         srv.write_chain_marker("c2")
         seen = []
         srv.report = lambda cap, ok, detail="", now=None: seen.append((cap, ok))
         check(srv.run_incremental_backup() is None and ("chain", False) in seen
-              and not srv.config.backup_dir.exists(),
+              and names(srv.config.backup_dir) == [base.name],
               "marker != manifest chain: incremental skipped, chain reported")
 
         # A manifest that can't advance withdraws the zip it just published.
@@ -733,8 +734,8 @@ def test_round1_fixes():
             raise OSError(28, "No space left on device")
         srv.save_manifest = full_disk
         srv.run_incremental_backup()
-        left = names(srv.config.backup_dir) if srv.config.backup_dir.exists() else []
-        check(left == [] and ("incremental", False) in seen
+        left = names(srv.config.backup_dir)
+        check(left == [base.name] and ("incremental", False) in seen
               and ("chain", True) in seen,
               f"zip withdrawn when its manifest can't be saved ({left}, {seen})")
 
@@ -790,6 +791,97 @@ def test_round1_fixes():
             server_mod.prune_lock = real
         check(r == {"skipped": "error"} and "couldn't be pruned" in alerts[-1],
               f"prune error -> alert, no exception ({r})")
+
+
+def test_round2_fixes():
+    print("review round 2")
+    # A base that isn't an exact full name of this server is undeterminable.
+    for bad in ("./mc_20261101_040000.zip", "mc_creative_20261101_040000.zip",
+                "mc_incr_00000000_20261101_050000.zip"):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            weeks = four_weeks(d)
+            incr(d, "mc", "99999999", "20261101_090000", bad, T0 + 50)
+            before = names(d)
+            prune(d, protect={weeks[3][0]})
+            check(names(d) == before, f"base {bad!r} -> nothing deleted")
+
+    with tempfile.TemporaryDirectory() as t:
+        srv, _ = make_server(Path(t))
+        mc = srv.config.minecraft_dir
+        (mc / "level.dat").write_text("v1")
+        seen = []
+        srv.report = lambda cap, ok, detail="", now=None: seen.append((cap, ok))
+        srv.backend = types.SimpleNamespace(
+            is_available=lambda: True, begin_save=lambda l: None,
+            files_ready=lambda l: [], end_save=lambda l: None,
+            checkpoint_open_sessions=lambda: None)
+        # Chain whose base full is gone: not extended.
+        srv.save_manifest({}, chain_id="c1", base_full="mc_20261101_040000.zip")
+        srv.write_chain_marker("c1")
+        check(srv.run_incremental_backup() is None and ("chain", False) in seen,
+              "base full missing -> incremental skipped + reported")
+        # A chain this process made repairs a marker that failed to write.
+        make_zip(srv.config.backup_dir / "mc_20261101_040000.zip")
+        srv.write_chain_marker("stale")
+        srv._trusted_chain = "c1"
+        seen.clear()
+        out = srv.run_incremental_backup()
+        check(out is not None and srv.read_chain_marker() == "c1"
+              and ("incremental", True) in seen,
+              f"trusted chain: marker rewritten, incremental saved ({seen})")
+
+    # Start-up prune re-checks after getting the lock; unknown -> no prune.
+    with tempfile.TemporaryDirectory() as t:
+        srv, _ = make_server(Path(t))
+        four_weeks(srv.config.backup_dir)
+        calls = [0]
+
+        def status(cfg):
+            calls[0] += 1
+            if calls[0] == 1:
+                return (True, GB, 2 * GB)
+            raise OSError("statvfs failed")
+        plan = types.SimpleNamespace(server_status=status)
+        check(retention.startup_prune(srv, plan, "") is None
+              and len(names(srv.config.backup_dir)) == 12,
+              "disk state unknown under the lock -> nothing deleted")
+
+    # Bedrock full: hashes only once the new chain is saved.
+    import core.server as server_mod
+
+    class Backend:
+        def is_available(self):
+            return True
+
+        def begin_save(self, log):
+            pass
+
+        def files_ready(self, log):
+            return None
+
+        def end_save(self, log):
+            pass
+    for manifest_ok in (False, True):
+        with tempfile.TemporaryDirectory() as t:
+            srv, _ = make_server(Path(t))
+            srv.backend = Backend()
+            (srv.config.minecraft_dir / "level.dat").write_text("x")
+            committed = []
+            srv.write_player_sidecar = lambda *a, **k: {"p": "h"}
+            srv.save_player_state = committed.append
+            if not manifest_ok:
+                def full_disk(*a, **k):
+                    raise OSError(28, "No space left on device")
+                srv.save_manifest = full_disk
+            real = server_mod.wait_for_settle
+            server_mod.wait_for_settle = lambda *a, **k: {}
+            try:
+                srv.run_backup()
+            finally:
+                server_mod.wait_for_settle = real
+            check(committed == ([{"p": "h"}] if manifest_ok else []),
+                  f"manifest saved={manifest_ok}: hashes committed={committed}")
 
 
 def test_validate_chain_full_disk():
@@ -901,7 +993,8 @@ def test_incremental_skips_not_failures():
         real = Server.report
         srv.report = lambda cap, ok, detail="", now=None: (
             cap == "incremental" and seen.append((cap, ok)))
-        srv.save_manifest({}, chain_id="c1", base_full="mc_x.zip")
+        make_zip(srv.config.backup_dir / "mc_20261101_040000.zip")
+        srv.save_manifest({}, chain_id="c1", base_full="mc_20261101_040000.zip")
         srv.write_chain_marker("c1")
         srv.backend = types.SimpleNamespace(is_available=lambda: True)
         check(srv.run_incremental_backup() is None and seen == [],
