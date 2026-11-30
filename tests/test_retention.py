@@ -668,7 +668,7 @@ def test_scheduled_full():
         srv._report_state.clear()
         srv.backend = types.SimpleNamespace(is_available=lambda: False)
         check(retention.run_scheduled_full(srv, progress.append) is None
-              and "isn't running" in alerts[-1],
+              and "can't reach" in alerts[-1],
               "server down: skipped and reported")
 
 
@@ -942,8 +942,28 @@ def test_round3_fixes():
             srv.run_backup()
         except RuntimeError:
             pass
-        check(alerts and "isn't running" in alerts[-1],
+        check(alerts and "can't reach" in alerts[-1],
               f"run_backup reports a down server ({alerts[-1:]})")
+
+
+def test_round4_lock_release():
+    print("review round 4: a failed flock never leaks the process lock")
+    real = backup_utils._flock_backup_dir
+
+    def broken(d, blocking):
+        raise OSError(28, "No space left on device")
+    backup_utils._flock_backup_dir = broken
+    try:
+        try:
+            with prune_lock(Path(".")):
+                pass
+        except OSError:
+            pass
+    finally:
+        backup_utils._flock_backup_dir = real
+    with tempfile.TemporaryDirectory() as t:
+        with prune_lock(Path(t)) as got:
+            check(got is True, "the next prune can still take the lock")
 
 
 def test_validate_chain_full_disk():

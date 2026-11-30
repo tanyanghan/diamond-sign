@@ -271,6 +271,9 @@ def main():
     parser.add_argument("--target-dir", help="override the restore target dir")
     parser.add_argument("--dry-run", action="store_true",
                         help="preview without writing files")
+    parser.add_argument("--no-lock", action="store_true",
+                        help="don't take the backup folder's lock (only with "
+                             "the bot stopped, where locking isn't possible)")
     args = parser.parse_args()
 
     (backup_dir, target_dir, manifest_path, exclude, copy_cmd,
@@ -282,13 +285,18 @@ def main():
 
     # Hold the bot's prune lock for the whole run, so it can't delete the
     # chain this restore is reading. (Best run with the bot stopped anyway.)
-    try:
-        lock = prune_lock(backup_dir)
-        got = lock.__enter__()
-    except OSError as e:
-        print(f"Warning: couldn't lock {backup_dir} against the bot's backup "
-              f"pruning ({e}). Make sure the bot is stopped.", file=sys.stderr)
-        lock, got = None, True
+    lock, got = None, True
+    if not args.no_lock:
+        try:
+            lock = prune_lock(backup_dir)
+            got = lock.__enter__()
+        except OSError as e:
+            # Without the lock the bot could delete part of this chain mid-
+            # restore, so don't guess.
+            print(f"Error: couldn't lock {backup_dir} against the bot's backup "
+                  f"pruning ({e}). Stop the bot and re-run with --no-lock.",
+                  file=sys.stderr)
+            sys.exit(1)
     try:
         if not got:
             print("The bot is pruning old backups in this folder right now -- "

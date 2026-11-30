@@ -695,7 +695,9 @@ with a weekly schedule, about two days with a daily one.
   (same `minecraft_dir` folder name) can't be told apart, so retention is off
   for both and the admin is told — give one its own `backup.dir`.
 - Use `restore.py` with the bot stopped; if the bot is pruning that folder at
-  the time, `restore.py` refuses and asks you to retry.
+  the time, `restore.py` refuses and asks you to retry. Where the folder can't
+  be locked at all (some network mounts), it stops; with the bot stopped, run
+  it again with `--no-lock`.
 
 **Alerts to the admin** (Telegram/Slack DM):
 

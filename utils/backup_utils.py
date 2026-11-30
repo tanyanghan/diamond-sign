@@ -619,40 +619,49 @@ def prune_lock(backup_dir: Path, blocking: bool = False):
     if not _PRUNE_PROCESS_LOCK.acquire(blocking=blocking):
         yield False
         return
-    fd = None
     try:
+        fd = _flock_backup_dir(backup_dir, blocking)
+        if fd is False:
+            yield False
+            return
         try:
-            import fcntl
-        except ImportError:
-            fcntl = None
-        if fcntl is not None:
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            mode = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
-            # flock the directory itself: no lock file to create, which a
-            # completely full disk (the case pruning exists for) could
-            # refuse. NFS emulates flock with byte-range locks, which need a
-            # writable fd -- there, fall back to a lock file.
-            fd = os.open(backup_dir, os.O_RDONLY)
-            try:
-                fcntl.flock(fd, mode)
-            except BlockingIOError:
-                os.close(fd)
-                fd = None
-                yield False
-                return
-            except OSError:
-                os.close(fd)
-                fd = os.open(backup_dir / PRUNE_LOCK_NAME,
-                             os.O_CREAT | os.O_RDWR, 0o644)
+            yield True
+        finally:
+            if fd is not None:
                 try:
-                    fcntl.flock(fd, mode)
-                except BlockingIOError:
-                    os.close(fd)
-                    fd = None
-                    yield False
-                    return
-        yield True
+                    os.close(fd)  # releases the flock
+                except OSError:
+                    pass
     finally:
-        if fd is not None:
-            os.close(fd)  # releases the flock
+        # Always, whatever happened above: a leaked process lock would make
+        # every later prune in this process report "busy".
         _PRUNE_PROCESS_LOCK.release()
+
+
+def _flock_backup_dir(backup_dir: Path, blocking: bool):
+    """flock for ``backup_dir``: an fd holding it, None where flock doesn't
+    exist (Windows), or False if another process holds it. Raises OSError if
+    it can't be taken at all (nothing is left open then)."""
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    mode = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+    # flock the directory itself: no lock file to create, which a completely
+    # full disk (the case pruning exists for) could refuse. NFS emulates
+    # flock with byte-range locks, which need a writable fd -- there, fall
+    # back to a lock file.
+    for opener in (lambda: os.open(backup_dir, os.O_RDONLY),
+                   lambda: os.open(backup_dir / PRUNE_LOCK_NAME,
+                                   os.O_CREAT | os.O_RDWR, 0o644)):
+        fd = opener()
+        try:
+            fcntl.flock(fd, mode)
+            return fd
+        except BlockingIOError:
+            os.close(fd)
+            return False
+        except OSError:
+            os.close(fd)
+    raise OSError(f"can't lock {backup_dir}")

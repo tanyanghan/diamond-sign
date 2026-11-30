@@ -606,8 +606,9 @@ class Server:
         """
         try:
             if not self.backend.is_available():
-                raise RuntimeError(f"{self.config.name} isn't running "
-                                   "(server backend not available)")
+                raise RuntimeError(f"can't reach {self.config.name}'s console "
+                                   "(server not running, or its RCON / tmux "
+                                   "session isn't set up)")
             path = self._run_backup(status_cb, offline)
         except Exception as e:
             self.report("full", False, str(e))
@@ -812,6 +813,7 @@ class Server:
         tmp_path = None
         try:
             mc_dir = self.config.minecraft_dir
+            marker_ok = True
             chain_id, base_full, old_files = self.load_manifest()
 
             # A chain must be established (by a full backup or restore) before
@@ -830,7 +832,10 @@ class Server:
             if marker != chain_id and chain_id == self._marker_repair_chain:
                 self.log.info("Incremental backup: rewriting the chain marker "
                               "for chain %s", chain_id)
-                self.write_chain_marker(chain_id)
+                # Our own world either way, so the incremental goes ahead; but
+                # the chain only counts as recovered once the marker is down
+                # (a restart would otherwise still see the stale one).
+                marker_ok = self.write_chain_marker(chain_id)
                 marker = chain_id
             if marker != chain_id:
                 self.log.warning("Incremental backup skipped: chain marker %s "
@@ -847,7 +852,11 @@ class Server:
                             f"chain's full backup {base_full or '(none)'} is missing "
                             "-- run /backup")
                 return None
-            self.report("chain", True)
+            if marker_ok:
+                self.report("chain", True)
+            else:
+                self.report("chain", False, "couldn't rewrite the chain marker "
+                            "(incremental backups carry on)")
 
             # First pass: quick scan to see if anything changed at all
             new_manifest = build_file_manifest(mc_dir, backup_dir,
@@ -1214,6 +1223,10 @@ class Server:
                 except Exception as e:
                     say(f"Pre-restore backup failed, aborting restore: {e}")
                     return
+                finally:
+                    # Its marker write may have failed and armed a repair;
+                    # the world it describes is about to be replaced.
+                    self._marker_repair_chain = ""
 
             # 2. Staged extraction, with the server still serving players.
             #    A failure here cannot hurt the live world: nothing has been

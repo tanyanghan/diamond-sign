@@ -387,7 +387,8 @@ def run_scheduled_full(server, progress, *, lock_wait=SCHEDULED_LOCK_WAIT):
     if not server.backend.is_available():
         server.log.warning("Scheduled backup skipped: backend not available")
         server.report("full", False, "the scheduled full backup was skipped: "
-                      f"{cfg.name} isn't running")
+                      f"can't reach {cfg.name}'s console (server not running, "
+                      "or its RCON / tmux session isn't set up)")
         return None
     if not server.backup_lock.acquire(timeout=lock_wait):
         server.log.warning("Scheduled backup skipped: another backup held the "
