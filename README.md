@@ -108,6 +108,8 @@ identity (one Telegram bot and/or one Slack app) fronting a list of **servers**.
 ```jsonc
 {
   "version": 1,
+  "low_disk_warn_gb": null,           // low-disk alert threshold in GB;
+                                         // null = room for 2 full backups
   "bots": [
     {
       "name": "default",                 // unique; namespaces this bot's auth
