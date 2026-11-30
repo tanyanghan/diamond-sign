@@ -31,6 +31,7 @@ from utils.backup_utils import (
     run_copy_command, trim_memory,
     wait_for_settle,
 )
+from backends.base import free_space_problem
 from utils.config import backup_exclude_names, EDITION_BEDROCK
 from utils.mc_versions import describe_version
 from utils import restore_core
@@ -560,6 +561,16 @@ class Server:
                     if "/db/" in str(p).replace("\\", "/")]
         if not db_files:
             return reset
+        # The build stages a copy of these db files in the backup dir. The
+        # sidecar is optional (per-player restore only): without room for the
+        # copy, skip it rather than fill the disk mid-backup.
+        problem = free_space_problem([self.config.backup_dir],
+                                     sum(n for _, n in db_files))
+        if problem:
+            self.log.warning("Player sidecar skipped: %s", problem)
+            log(f"Player sidecar skipped ({problem}): /restore_player can't "
+                "use this backup")
+            return reset
         try:
             # The build runs in a short-lived SUBPROCESS: the amulet/LevelDB
             # native layer retains memory across in-process open/close cycles
@@ -619,12 +630,31 @@ class Server:
                 raise RuntimeError(f"can't reach {self.config.name}'s console "
                                    "(server not running, or its RCON / tmux "
                                    "session isn't set up)")
+            self._check_full_backup_room(status_cb)
             path = self._run_backup(status_cb, offline)
         except Exception as e:
             self.report("full", False, str(e))
             raise
         self.report("full", True)
         return path
+
+    def _check_full_backup_room(self, status_cb) -> None:
+        """Refuse a full backup that can't fit, BEFORE the world is frozen or
+        anything written: filling the disk would make the backup fail anyway,
+        and meanwhile the Minecraft server (same disk) couldn't save either.
+        Every full goes through here -- /backup, scheduled, pre-restore,
+        pre-/post-update -- and their callers already treat a failure as
+        "don't go on" (no restore, no update)."""
+        from core import retention
+        try:
+            free, need, basis = retention.full_backup_room(self.config)
+        except OSError as e:
+            self.log.warning("Backup: couldn't measure free disk space (%s); "
+                             "going ahead", e)
+            return
+        if free < need:
+            raise RuntimeError(retention.not_enough_room_message(
+                self.config, free, need, basis))
 
     def _run_backup(self, status_cb, offline):
         backup_dir = self.config.backup_dir
@@ -884,6 +914,21 @@ class Server:
 
             if not self.backend.is_available():
                 self.log.warning("Incremental backup skipped: server backend not available")
+                return None
+
+            # Room for it? The changed files' full (uncompressed) sizes are an
+            # upper bound on the zip. Checked before the world is frozen.
+            est = 0
+            for rel in changed:
+                try:
+                    est += (mc_dir / rel).stat().st_size
+                except OSError:
+                    pass
+            problem = free_space_problem([backup_dir], int(1.1 * est))
+            if problem:
+                self.log.warning("Incremental backup skipped: %s", problem)
+                self.report("incremental", False, f"skipped: {problem} "
+                            f"(~{est / 1024 ** 2:.0f} MB of changes to back up)")
                 return None
 
             backup_dir.mkdir(parents=True, exist_ok=True)
@@ -1234,6 +1279,10 @@ class Server:
                 except Exception as e:
                     say(f"Pre-restore backup failed, aborting restore: {e}")
                     return
+                # That backup used disk space the pre-flight counted as free.
+                restore_core.check_disk_space(
+                    chain, point_idx, staging or mc_dir,
+                    self.config.backup_dir, True, say)
 
             # 2. Staged extraction, with the server still serving players.
             #    A failure here cannot hurt the live world: nothing has been

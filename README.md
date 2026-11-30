@@ -108,8 +108,11 @@ identity (one Telegram bot and/or one Slack app) fronting a list of **servers**.
 ```jsonc
 {
   "version": 1,
-  "low_disk_warn_gb": null,           // low-disk alert threshold in GB;
-                                         // null = room for 2 full backups
+  "low_disk_warn": "4x",              // warn the admin below this much free
+                                         // space: "4x" = 4 x the full backup
+                                         // size, or a number of GB (e.g. 50)
+  "low_disk_prune": "2x",             // prune surplus old backups below this
+                                         // ("2x", or GB); keep it >= "1x"
   "bots": [
     {
       "name": "default",                 // unique; namespaces this bot's auth
@@ -676,10 +679,12 @@ with every incremental built on them; older fulls go, together with their
 incrementals. That is about `keep_full` × the schedule of history: two weeks
 with a weekly schedule, about two days with a daily one.
 
-- **When:** right after each *scheduled* full backup succeeds, and at start-up
-  only if the backup disk is low. `/backup`, `/update_server` and `/restore`
-  never prune, so they can leave extra fulls until the next scheduled backup
-  (two `/backup`s in a row must not delete the chain you're on).
+- **When:** right after each *scheduled* full backup succeeds, and whenever
+  the backup disk drops below the **prune level** (checked at start-up and
+  every 10 minutes; see the alerts below). `/backup`, `/update_server` and
+  `/restore` never prune, so with enough disk they leave extra fulls until the
+  next scheduled backup (two `/backup`s in a row must not delete the chain
+  you're on).
 - **What is always kept:** the current chain's full backup (even when a restore
   moved the chain onto an old one), and the full just made. "Most recently
   used" means the latest of the full's own file time and its newest
@@ -690,9 +695,17 @@ with a weekly schedule, about two days with a daily one.
   a chain's full can't be determined, or fewer than `keep_full` good fulls
   exist; other servers' backups; off-server copies (`copy_cmd` targets).
 - **Disk space needed:** room for `keep_full + 1` fulls — the new one is written
-  before the old ones are deleted. If a scheduled full won't fit (less than
-  1.1 × the last full + 1 GB free) it is skipped, old backups are pruned, and
-  the admin is told; `keep_full: 1` plus a bot restart frees the most.
+  before the old ones are deleted. Every full backup (`/backup`, scheduled,
+  before a restore or update, after an update) first checks there is room:
+  1.1 × the last full + 1 GB, or before the first full, the server folder's
+  size + 1 GB. If not, it is refused before the world is frozen or anything
+  written (a restore or update then doesn't go ahead) and the admin is told.
+  A scheduled full prunes surplus old backups first and only then gives up;
+  a lower `keep_full` frees the most.
+  Incremental backups check for the changed files' size + 100 MB, and
+  `/restore_player` for 100 MB on the world's and the backups' disk — both
+  before the world is frozen (or, on Bedrock, the server stopped) — and are
+  skipped or refused otherwise.
 - Two servers whose backups would have the same names in the same `backup.dir`
   (same `minecraft_dir` folder name) can't be told apart, so retention is off
   for both and the admin is told — give one its own `backup.dir`.
@@ -703,12 +716,24 @@ with a weekly schedule, about two days with a daily one.
 
 **Alerts to the admin** (Telegram/Slack DM):
 
-- **Low disk:** checked every 10 minutes on every disk the servers use (backups,
-  worlds, the update download cache). A disk is low when it has less free space
-  than **two full backups** of every server backing up to it (at least 1.1 × the
-  biggest full + 1 GB; 2 GB for disks without backups). Repeated at most daily;
-  a "disk space OK again" message follows once it recovers. Set a top-level
-  `"low_disk_warn_gb": 10` in `diamondsign.json` to use a fixed threshold.
+- **Low disk**, checked every 10 minutes (the first 5 minutes after start) on
+  every disk the servers use (backups, worlds, the update download cache), at
+  two levels:
+
+  | Level | Setting (default) | Below it |
+  |---|---|---|
+  | Warn | `low_disk_warn` (`"4x"`) | ⚠️ alert; nothing deleted |
+  | Prune | `low_disk_prune` (`"2x"`) | surplus old backups (beyond `keep_full`) are pruned and you're told what was freed; 🚨 if that isn't enough |
+
+  Each is either a multiple of the full backup size — `"2x"` is twice the
+  newest full backup of every server backing up to that disk, re-measured as
+  backups grow — or a plain number of GB free (`50`). Disks without backups
+  warn below 2 GB. Alerts repeat at most daily, and "disk space OK again"
+  follows once it recovers (within the same bot run). Both are top-level in
+  `diamondsign.json`; the warn level is never below the prune level. A prune
+  level below one full backup (`"0.5x"`, or too few GB) is reported daily:
+  the disk could then be too full for a full backup without anything being
+  pruned.
 - **Backup failures:** a failed full backup at once; incrementals or the
   off-server copy after two failures in a row; a broken backup chain (no chain,
   so incrementals are skipped) at once. Repeated at most daily, with a

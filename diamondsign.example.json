@@ -1,6 +1,7 @@
 {
   "version": 1,
-  "low_disk_warn_gb": null,
+  "low_disk_warn": "4x",
+  "low_disk_prune": "2x",
   "bots": [
     {
       "name": "survival-bot",

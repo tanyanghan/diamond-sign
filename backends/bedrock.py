@@ -29,7 +29,7 @@ from utils.config import get_level_name
 from utils.logtail import split_complete_lines
 from .base import (
     ServerBackend, BackendUnavailable, EVENT_JOIN, EVENT_LEAVE, EVENT_DEATH,
-    CAP_PLAYER_RESTORE, CAP_STATS, MSG_PREFIX,
+    CAP_PLAYER_RESTORE, CAP_STATS, MSG_PREFIX, free_space_problem,
 )
 from .mux import detect
 
@@ -840,6 +840,18 @@ class BedrockBackend(ServerBackend):
                 status("Could not read player data from the selected backup.")
                 return
             backup_key, value = resolved
+
+            # Room for the undo copy and the db write, checked BEFORE the
+            # server is stopped: on a full disk the restore would fail anyway,
+            # after needless downtime.
+            problem = free_space_problem(
+                [bedrock_player.world_db_path(self.config.minecraft_dir),
+                 self.config.backup_dir],
+                2 * len(value))
+            if problem:
+                status(f"Restore refused: {problem}. The server was not "
+                       "stopped.")
+                return
 
             # 2+3. Establish server state BEFORE injecting anything: if it is
             # already down (crashed, or an admin killed a hung shutdown by

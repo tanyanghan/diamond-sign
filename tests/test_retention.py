@@ -509,9 +509,10 @@ def test_name_clash():
 GB = retention.GB
 
 
-def fake_plan(cfgs, free, sizes, warn_gb=None):
+def fake_plan(cfgs, free, sizes, warn=("x", 4.0), prune=("x", 2.0)):
     """DiskPlan over real dirs, with sizes and free space faked."""
-    plan = retention.DiskPlan(cfgs, warn_gb=warn_gb, world_bytes=lambda c: 0)
+    plan = retention.DiskPlan(cfgs, warn=warn, prune=prune,
+                              world_bytes=lambda c: 0)
     plan.free = lambda dev: free[0]
     plan._server_bytes = lambda cfg: sizes[cfg.name]
     return plan
@@ -533,18 +534,37 @@ def test_disk_plan():
         free[0] = 9 * GB
         check(plan.server_status(a.config)[0] is False, "9 GB free is fine")
         small = fake_plan([a.config], free, {"A": int(0.2 * GB)})
-        need = small.need(small.backup_dev["A"])
-        check(need == int(1.1 * int(0.2 * GB)) + GB,
-              f"small fulls: room for one more + 1 GB ({need / GB:.2f} GB)")
-        fixed = fake_plan([a.config], free, {"A": GB}, warn_gb=20)
-        check(fixed.need(fixed.backup_dev["A"]) == 20 * GB, "override wins")
+        dev_a = small.backup_dev["A"]
+        check(small.prune_need(dev_a) == int(2 * int(0.2 * GB)),
+              "small fulls: 2x is exactly twice the full")
+        fixed = fake_plan([a.config], free, {"A": GB}, warn=("gb", 20.0),
+                          prune=("gb", 5.0))
+        check(fixed.warn_need(dev_a) == 20 * GB and fixed.prune_need(dev_a) == 5 * GB,
+              "GB numbers for both levels")
+        two = fake_plan([a.config, b.config], free, {"A": 3 * GB, "B": 1 * GB})
+        check(two.warn_need(dev) == 16 * GB and two.prune_need(dev) == 8 * GB,
+              "defaults: warn 4x, prune 2x of the fulls on that disk")
+        mixed = fake_plan([a.config], free, {"A": 3 * GB}, warn=("x", 3.0),
+                          prune=("gb", 4.0))
+        check(mixed.warn_need(dev_a) == 9 * GB and mixed.prune_need(dev_a) == 4 * GB,
+              "mixed: 3x warn, 4 GB prune")
+        low_warn = fake_plan([a.config], free, {"A": 3 * GB}, warn=("gb", 1.0))
+        check(low_warn.warn_need(dev_a) == low_warn.prune_need(dev_a),
+              "warn level never below the prune level")
+        check(two.prune_level_too_low(dev) is None, "2x: prune level fine")
+        half = fake_plan([a.config], free, {"A": 3 * GB}, prune=("x", 0.5))
+        check(half.prune_level_too_low(dev_a) == (int(1.5 * GB), 3 * GB),
+              "0.5x: below one full backup")
+        gb2 = fake_plan([a.config], free, {"A": 3 * GB}, prune=("gb", 2.0))
+        check(gb2.prune_level_too_low(dev_a) == (2 * GB, 3 * GB),
+              "2 GB with 3 GB fulls: below one full backup")
 
         # Real sizes: the newest full counts, re-read each time.
         real = retention.DiskPlan([a.config], world_bytes=lambda c: 5)
         d = real.backup_dev["A"]
-        check(real.need(d) == retention.GB + int(1.1 * 5), "no full yet: world size")
+        check(real.need(d) == 10, "no full yet: 2x the world size")
         make_zip(a.config.backup_dir / "A_20261101_040000.zip", {"a": "x" * 5000})
-        check(real.need(d) > retention.GB + 6, "a new full is picked up")
+        check(real.need(d) > 10000, "a new full is picked up")
 
 
 def test_disk_watch():
@@ -564,13 +584,39 @@ def test_check_disks_one_alert_per_bot():
         root = Path(t)
         a, _ = make_server(root, name="A")
         b, _ = make_server(root, name="B")
-        plan = fake_plan([a.config, b.config], [GB], {"A": GB, "B": GB})
-        sent = []
+        # 6 GB free: below the warn level (8), above the prune level (4).
+        free = [6 * GB]
+        plan = fake_plan([a.config, b.config], free, {"A": GB, "B": GB})
+        sent, pruned = [], []
         bot = types.SimpleNamespace(config=types.SimpleNamespace(name="bot"),
                                     servers=[a, b], alert_admins=sent.append)
-        retention.check_disks(plan, [bot], retention.DiskWatch(), now=0)
-        check(len(sent) == 1 and "Low disk" in sent[0] and "A, B" in sent[0],
-              f"one alert naming both ({sent})")
+        watch = retention.DiskWatch()
+        retention.check_disks(plan, [bot], watch, now=0, prune=pruned.append)
+        check(len(sent) == 1 and "Low disk" in sent[0] and "A, B" in sent[0]
+              and "pruned below 4.0 GB" in sent[0],
+              f"warn level: one alert naming both ({sent})")
+        check(pruned == [], "warn level: nothing pruned")
+
+        # Below the prune level: both servers pruned; the prune frees enough.
+        free[0] = 3 * GB
+
+        def prune(server):
+            pruned.append(server.config.name)
+            free[0] = 5 * GB
+        sent.clear()
+        retention.check_disks(plan, [bot], watch, now=3600, prune=prune)
+        check(pruned == ["A", "B"], f"prune level: both servers pruned ({pruned})")
+        check(not any("critically" in m for m in sent), "freed enough: no urgent alert")
+
+        # Below the prune level and pruning can't help: urgent alert, daily.
+        free[0] = GB
+        pruned.clear()
+        sent.clear()
+        retention.check_disks(plan, [bot], watch, now=7200, prune=pruned.append)
+        check(any("critically low" in m for m in sent), f"urgent alert ({sent})")
+        sent.clear()
+        retention.check_disks(plan, [bot], watch, now=9000, prune=pruned.append)
+        check(not any("critically" in m for m in sent), "urgent alert not repeated")
 
 
 def test_startup_prune():
@@ -624,7 +670,7 @@ def test_scheduled_full():
         weeks = four_weeks(srv.config.backup_dir)
         progress = []
         real_room = retention.full_backup_room
-        retention.full_backup_room = lambda d, p: (GB, 5 * GB)
+        retention.full_backup_room = lambda cfg, world_bytes=None: (GB, 5 * GB, "full")
         try:
             check(retention.run_scheduled_full(srv, progress.append) is None,
                   "not enough disk: skipped")
@@ -970,6 +1016,351 @@ def test_round4_lock_release():
     with tempfile.TemporaryDirectory() as t:
         with prune_lock(Path(t)) as got:
             check(got is True, "the next prune can still take the lock")
+
+
+def test_disk_level_config():
+    print("disk level config")
+    from utils import config as c
+    parse = lambda **kw: c._app_from_dict({"bots": [], **kw})
+    app = parse()
+    check(app.low_disk_warn == ("x", 4.0) and app.low_disk_prune == ("x", 2.0),
+          "defaults: 4x and 2x")
+    app = parse(low_disk_warn="3X", low_disk_prune=" 1.5x ")
+    check(app.low_disk_warn == ("x", 3.0) and app.low_disk_prune == ("x", 1.5),
+          "multiples parsed")
+    app = parse(low_disk_warn=50, low_disk_prune="20")
+    check(app.low_disk_warn == ("gb", 50.0) and app.low_disk_prune == ("gb", 20.0),
+          "GB numbers parsed (number or numeric string)")
+    app = parse(low_disk_warn_gb=30)
+    check(app.low_disk_warn == ("gb", 30.0), "old _gb key still read")
+    check(any("below" in p for p in c.validate_config(
+        parse(low_disk_warn=5, low_disk_prune=10))), "warn below prune (GB) rejected")
+    check(any("below" in p for p in c.validate_config(
+        parse(low_disk_warn="1x", low_disk_prune="2x"))), "warn below prune (x) rejected")
+    check(not any("low_disk" in p for p in c.validate_config(
+        parse(low_disk_warn="4x", low_disk_prune=10))), "mixed units not compared")
+    for bad in ("lots", "x2", True, -1, "-2x"):
+        check(any("low_disk_prune must be" in p for p in c.validate_config(
+            parse(low_disk_prune=bad))), f"{bad!r} rejected")
+
+
+def test_monitor_prune_end_to_end():
+    print("monitor prunes below the prune level")
+    with tempfile.TemporaryDirectory() as t:
+        srv, alerts = make_server(Path(t))
+        weeks = four_weeks(srv.config.backup_dir)
+        free = [GB]
+        plan = fake_plan([srv.config], free, {"mc": GB})
+        bot = types.SimpleNamespace(config=types.SimpleNamespace(name="bot"),
+                                    servers=[srv], alert_admins=alerts.append)
+        retention.check_disks(plan, [bot], retention.DiskWatch(), now=0)
+        left = [n for n in names(srv.config.backup_dir) if "_incr_" not in n]
+        check(left == sorted([weeks[2][0], weeks[3][0]]),
+              f"surplus fulls pruned by the monitor ({left})")
+        check(any("pruned" in a for a in alerts), f"admin told ({alerts})")
+
+
+def test_prune_setting_alert():
+    print("prune level below one full -> daily alert")
+    with tempfile.TemporaryDirectory() as t:
+        srv, _ = make_server(Path(t))
+        plan = fake_plan([srv.config], [100 * GB], {"mc": 3 * GB},
+                         prune=("x", 0.5))
+        sent = []
+        bot = types.SimpleNamespace(config=types.SimpleNamespace(name="bot"),
+                                    servers=[srv], alert_admins=sent.append)
+        watch = retention.DiskWatch()
+        retention.check_disks(plan, [bot], watch, now=0, prune=lambda s: None)
+        check(len(sent) == 1 and "below the size of one full backup" in sent[0]
+              and "0.5x" in sent[0], f"alerted ({sent})")
+        retention.check_disks(plan, [bot], watch, now=3600, prune=lambda s: None)
+        check(len(sent) == 1, "not repeated within a day")
+        ok = fake_plan([srv.config], [100 * GB], {"mc": 3 * GB})
+        sent.clear()
+        retention.check_disks(ok, [bot], retention.DiskWatch(), now=0,
+                              prune=lambda s: None)
+        check(sent == [], "2x: no alert")
+
+
+def test_full_backup_room_check():
+    print("every full backup checks for room first")
+    with tempfile.TemporaryDirectory() as t:
+        srv, alerts = make_server(Path(t))
+        mc = srv.config.minecraft_dir
+        (mc / "world").mkdir()
+        (mc / "world" / "r.mca").write_bytes(b"x" * 300_000)
+        free, need, basis = retention.full_backup_room(srv.config)
+        check(basis == "folder" and need >= GB + 300_000,
+              f"no full yet: estimated from the server folder ({need - GB} bytes + 1 GB)")
+        make_zip(srv.config.backup_dir / "mc_20261101_040000.zip",
+                 {"a": "y" * 100_000})
+        free, need, basis = retention.full_backup_room(srv.config)
+        check(basis == "full" and GB < need < GB + 200_000,
+              "with a full: 1.1 x its size + 1 GB")
+
+        srv.backend = types.SimpleNamespace(
+            is_available=lambda: True,
+            begin_save=lambda l: check(False, "world not frozen when refused"))
+        real = retention.full_backup_room
+        retention.full_backup_room = lambda cfg, world_bytes=None: (
+            GB, 5 * GB, "folder")
+        try:
+            try:
+                srv.run_backup()
+                check(False, "refused")
+            except RuntimeError as e:
+                check("not enough disk for a full backup" in str(e)
+                      and "server folder" in str(e), f"refused: {e}")
+        finally:
+            retention.full_backup_room = real
+        check(alerts and "not enough disk" in alerts[-1], "and reported to the admin")
+        check(names(srv.config.backup_dir) == ["mc_20261101_040000.zip"],
+              "nothing written")
+
+
+def test_small_write_checks():
+    print("incremental and /restore_player check for room first")
+    import shutil as _shutil
+    import backends.base as bbase
+    real_usage = _shutil.disk_usage
+    tiny = types.SimpleNamespace(total=GB, used=GB, free=10 * 1024 * 1024)
+
+    with tempfile.TemporaryDirectory() as t:
+        check(bbase.free_space_problem([Path(t)]) is None, "plenty of room -> None")
+        _shutil.disk_usage = lambda p: tiny
+        try:
+            msg = bbase.free_space_problem([Path(t) / "missing" / "dir"])
+        finally:
+            _shutil.disk_usage = real_usage
+        check(msg and "10 MB free" in msg, f"short disk named ({msg})")
+
+    # Incremental: refused before the world is frozen.
+    with tempfile.TemporaryDirectory() as t:
+        srv, _ = make_server(Path(t))
+        base = make_zip(srv.config.backup_dir / "mc_20261101_040000.zip")
+        srv.save_manifest({}, chain_id="c1", base_full=base.name)
+        srv.write_chain_marker("c1")
+        (srv.config.minecraft_dir / "level.dat").write_text("changed")
+        seen = []
+        srv.report = lambda cap, ok, detail="", now=None: seen.append((cap, ok, detail))
+        srv.backend = types.SimpleNamespace(
+            is_available=lambda: True,
+            begin_save=lambda l: check(False, "world frozen despite no room"))
+        _shutil.disk_usage = lambda p: tiny
+        try:
+            out = srv.run_incremental_backup()
+        finally:
+            _shutil.disk_usage = real_usage
+        fails = [x for x in seen if x[0] == "incremental"]
+        check(out is None and fails and not fails[0][1]
+              and "not enough disk space" in fails[0][2],
+              f"incremental skipped + reported ({fails})")
+
+    # Java /restore_player: refused before save-off; a failed write leaves no .tmp.
+    import backends.java as bjava
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t)
+        pdir = root / "world" / "playerdata"
+        pdir.mkdir(parents=True)
+        (pdir / "u1.dat").write_bytes(b"old")
+        msgs = []
+        fake = types.SimpleNamespace(
+            config=types.SimpleNamespace(name="mc", minecraft_dir=root,
+                                         backup_dir=root / "b", edition="java",
+                                         console_log=None),
+            is_player_online=lambda u: False,
+            begin_save=lambda log: msgs.append("save-off"),
+            end_save=lambda log: msgs.append("save-on"),
+            _live_playerdata_dir=lambda: pdir)
+        version = {"kind": "file", "path": pdir / "u1.dat", "source": "x",
+                   "timestamp": "t"}
+        _shutil.disk_usage = lambda p: tiny
+        try:
+            bjava.JavaBackend.restore_player(fake, "Steve", "u1", version,
+                                             status_cb=msgs.append)
+        finally:
+            _shutil.disk_usage = real_usage
+        check("save-off" not in msgs and any("Restore refused" in m for m in msgs),
+              f"Java: refused before save-off ({msgs})")
+
+        msgs.clear()
+        real_settle = bjava.wait_for_settle
+        bjava.wait_for_settle = lambda *a, **k: {}
+        real_write = Path.write_bytes
+
+        def full_disk(self, data):
+            if self.name.endswith(".tmp"):
+                real_write(self, data[:1])
+                raise OSError(28, "No space left on device")
+            return real_write(self, data)
+        Path.write_bytes = full_disk
+        try:
+            bjava.JavaBackend.restore_player(fake, "Steve", "u1", version,
+                                             status_cb=msgs.append)
+        finally:
+            Path.write_bytes = real_write
+            bjava.wait_for_settle = real_settle
+        check(not (pdir / "u1.dat.tmp").exists() and (pdir / "u1.dat").read_bytes() == b"old"
+              and "save-on" in msgs,
+              f"Java: failed write leaves the .dat and no .tmp ({sorted(p.name for p in pdir.iterdir())})")
+
+    # Bedrock /restore_player: refused before the server is stopped.
+    import backends.bedrock as bbed
+    from utils import bedrock_player
+    msgs = []
+    fake = types.SimpleNamespace(
+        config=types.SimpleNamespace(name="bed", minecraft_dir=Path("."),
+                                     backup_dir=Path("."), mux_start_cmd=""),
+        probe_stopped=lambda timeout=10: check(False, "server probed/stopped") or False,
+        stop_server=lambda s: check(False, "server stopped despite no room"))
+    real_read, real_resolve = bedrock_player.read_sidecar, bedrock_player.resolve_from_sidecar
+    bedrock_player.read_sidecar = lambda p: {}
+    bedrock_player.resolve_from_sidecar = lambda sc, ident: ("key", b"v" * 1000)
+    _shutil.disk_usage = lambda p: tiny
+    try:
+        bbed.BedrockBackend.restore_player(
+            fake, "Alex", "x1", {"idents": ["i"], "path": Path("z.zip"),
+                                 "timestamp": "t"}, status_cb=msgs.append)
+    finally:
+        _shutil.disk_usage = real_usage
+        bedrock_player.read_sidecar, bedrock_player.resolve_from_sidecar = \
+            real_read, real_resolve
+    check(any("was not stopped" in m for m in msgs),
+          f"Bedrock: refused before stopping the server ({msgs})")
+
+
+def _world_size(cfg):
+    return retention._world_bytes(cfg)
+
+
+def test_disk_levels_review():
+    print("disk levels review round")
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t)
+        a, _ = make_server(root, name="A")
+        free = [GB]
+        plan = fake_plan([a.config], free, {"A": GB})    # prune 2 GB, warn 4 GB
+        sent = []
+        bot = types.SimpleNamespace(config=types.SimpleNamespace(name="bot"),
+                                    servers=[a], alert_admins=sent.append)
+        watch = retention.DiskWatch()
+        calls = []
+
+        # A backup in progress on that disk: no prune, no alerts this pass.
+        a.backup_lock.acquire()
+        try:
+            retention.check_disks(plan, [bot], watch, now=0, prune=calls.append)
+        finally:
+            a.backup_lock.release()
+        check(calls == [] and sent == [], "disk skipped while a backup runs")
+
+        # The prune couldn't run (busy): warning yes, urgent alert no.
+        retention.check_disks(plan, [bot], watch, now=10,
+                              prune=lambda s: {"skipped": "busy"})
+        check(not any("critically" in m for m in sent)
+              and any("Low disk" in m for m in sent),
+              f"busy prune: no urgent alert ({sent})")
+
+        # A prune ran and it's still low: urgent; then flicker above/below
+        # the level doesn't re-alert (hysteresis on the real level).
+        sent.clear()
+        retention.check_disks(plan, [bot], watch, now=20, prune=lambda s: None)
+        check(sum("critically" in m for m in sent) == 1, "urgent once a prune ran")
+        for i, f in enumerate([2.05 * GB, 1.9 * GB, 2.1 * GB, 1.95 * GB]):
+            free[0] = int(f)
+            retention.check_disks(plan, [bot], watch, now=30 + i,
+                                  prune=lambda s: None)
+        check(sum("critically" in m for m in sent) == 1,
+              "no repeat when free flickers around the prune level")
+
+    # Bedrock: no room for the sidecar's db copy -> sidecar skipped, backup goes on.
+    import shutil as _shutil
+    with tempfile.TemporaryDirectory() as t:
+        srv, _ = make_server(Path(t))
+        srv.config.edition = "bedrock"
+        db = srv.config.minecraft_dir / "worlds" / "w" / "db"
+        db.mkdir(parents=True)
+        (db / "000001.ldb").write_bytes(b"x" * 1000)
+        msgs = []
+        real_usage = _shutil.disk_usage
+        _shutil.disk_usage = lambda p: types.SimpleNamespace(
+            total=GB, used=GB, free=50 * 1024 * 1024)
+        try:
+            out = srv.write_player_sidecar(None, [(db / "000001.ldb", 1000)],
+                                           True, msgs.append)
+        finally:
+            _shutil.disk_usage = real_usage
+        check(out == {} and any("sidecar skipped" in m for m in msgs),
+              f"sidecar skipped for lack of room, hashes reset ({msgs})")
+        _, need, _ = retention.full_backup_room(srv.config)
+        check(need == GB + _world_size(srv.config),
+              "full room doesn't count the optional db copy")
+
+    # Non-finite / absurd levels are rejected.
+    from utils import config as c
+    for bad in ("nan", "inf", "1e308", "infx", 1e308, 10 ** 400):
+        check(any("low_disk_warn must be" in p for p in c.validate_config(
+            c._app_from_dict({"bots": [], "low_disk_warn": bad}))),
+            f"{bad!r} rejected")
+
+    # CRC verdicts are reused for unchanged zips.
+    with tempfile.TemporaryDirectory() as t:
+        d = Path(t)
+        weeks = four_weeks(d)
+        a_corrupt = d / weeks[0][0]
+        corrupt(a_corrupt, T0)
+        reads = []
+        real = restore_core.validate_backup_zip
+        restore_core.validate_backup_zip = lambda path: reads.append(path.name) or real(path)
+        try:
+            prune(d, protect={weeks[3][0]})
+            first = list(reads)
+            prune(d, protect={weeks[3][0]})
+        finally:
+            restore_core.validate_backup_zip = real
+        check(first and reads == first, f"second prune re-read nothing ({reads})")
+
+    # A replaced zip (same size, mtime preserved) is re-verified.
+    with tempfile.TemporaryDirectory() as t:
+        z = make_zip(Path(t) / "mc_20261101_040000.zip", {"a": "x" * 1000}, mtime=T0)
+        check(restore_core._cached_validation(z) is None, "valid at first")
+        size = z.stat().st_size
+        z.unlink()
+        z.write_bytes(bytes(size))
+        os.utime(z, (T0, T0))
+        check(restore_core._cached_validation(z) is not None,
+              "replaced copy with the same size and mtime is checked again")
+
+    # No local server backs up to the disk: no urgent alert from this process.
+    with tempfile.TemporaryDirectory() as t:
+        a, _ = make_server(Path(t), name="A")
+        plan = fake_plan([a.config], [GB], {"A": GB})
+        sent = []
+        bot = types.SimpleNamespace(config=types.SimpleNamespace(name="bot"),
+                                    servers=[], alert_admins=sent.append)
+        retention.check_disks(plan, [bot], retention.DiskWatch(), now=0,
+                              prune=lambda s: None)
+        check(not any("critically" in m for m in sent),
+              "another process's backups: no urgent alert here")
+
+    # Java /restore_player: a source pruned since listing -> refused before save-off.
+    import backends.java as bjava
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t)
+        msgs = []
+        fake = types.SimpleNamespace(
+            config=types.SimpleNamespace(name="mc", minecraft_dir=root,
+                                         backup_dir=root / "b"),
+            is_player_online=lambda u: False,
+            begin_save=lambda log: msgs.append("save-off"),
+            end_save=lambda log: msgs.append("save-on"),
+            _live_playerdata_dir=lambda: root)
+        bjava.JavaBackend.restore_player(
+            fake, "Steve", "u1", {"kind": "zip", "path": root / "gone.zip",
+                                  "entry": "x", "source": "s", "timestamp": "t"},
+            status_cb=msgs.append)
+        check("save-off" not in msgs and any("is gone" in m for m in msgs),
+              f"missing source refused before save-off ({msgs})")
 
 
 def test_validate_chain_full_disk():
