@@ -652,16 +652,30 @@ def _flock_backup_dir(backup_dir: Path, blocking: bool):
     # full disk (the case pruning exists for) could refuse. NFS emulates
     # flock with byte-range locks, which need a writable fd -- there, fall
     # back to a lock file.
-    for opener in (lambda: os.open(backup_dir, os.O_RDONLY),
-                   lambda: os.open(backup_dir / PRUNE_LOCK_NAME,
-                                   os.O_CREAT | os.O_RDWR, 0o644)):
-        fd = opener()
-        try:
-            fcntl.flock(fd, mode)
-            return fd
-        except BlockingIOError:
-            os.close(fd)
-            return False
-        except OSError:
-            os.close(fd)
-    raise OSError(f"can't lock {backup_dir}")
+    # Only the "this filesystem can't flock a read-only fd" errors switch to
+    # the lock file -- they hit the bot and restore.py alike, so both always
+    # lock the same object. Anything else (permissions, ...) is raised.
+    import errno
+    fallback = {errno.EBADF, errno.EINVAL, errno.ENOLCK,
+                getattr(errno, "EOPNOTSUPP", -1), getattr(errno, "ENOTSUP", -1)}
+    fd = os.open(backup_dir, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, mode)
+        return fd
+    except BlockingIOError:
+        os.close(fd)
+        return False
+    except OSError as e:
+        os.close(fd)
+        if e.errno not in fallback:
+            raise
+    fd = os.open(backup_dir / PRUNE_LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, mode)
+        return fd
+    except BlockingIOError:
+        os.close(fd)
+        return False
+    except OSError:
+        os.close(fd)
+        raise

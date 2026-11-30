@@ -825,6 +825,12 @@ def test_round2_fixes():
         make_zip(srv.config.backup_dir / "mc_20261101_040000.zip")
         srv.write_chain_marker("stale")
         srv._marker_repair_chain = "c1"
+        srv._marker_repair_world = ("another", "world")   # swapped by hand
+        seen.clear()
+        check(srv.run_incremental_backup() is None
+              and srv.read_chain_marker() == "stale",
+              "different world directory -> no repair, incremental skipped")
+        srv._marker_repair_world = srv._world_identity()
         seen.clear()
         out = srv.run_incremental_backup()
         check(out is not None and srv.read_chain_marker() == "c1"

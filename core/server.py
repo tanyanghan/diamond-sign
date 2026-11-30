@@ -121,6 +121,7 @@ class Server:
         # successful marker write and whenever the world is replaced
         # (restore, update) -- a mismatch then still means "not our world".
         self._marker_repair_chain = ""
+        self._marker_repair_world = None
 
         # Player-facing state (populated by load_state() once the backend is set):
         # the {player_id: name} registry (backend-sourced), plus recorded
@@ -315,6 +316,15 @@ class Server:
         atomic_write_json(self.manifest_path, {"chain_id": chain_id,
                                                "base_full": base_full,
                                                "files": files})
+
+    def _world_identity(self):
+        """(device, inode) of the world directory: a directory swapped in
+        by hand while the bot runs has a different one."""
+        try:
+            st = os.stat(self.config.minecraft_dir)
+            return (st.st_dev, st.st_ino)
+        except OSError:
+            return None
 
     def write_chain_marker(self, chain_id: str) -> bool:
         """Write chain ID to the chain marker (CHAIN_MARKER_NAME) in the world dir.
@@ -767,6 +777,7 @@ class Server:
                 self.report("chain", True)
             else:
                 self._marker_repair_chain = chain_id
+                self._marker_repair_world = self._world_identity()
                 self.report("chain", False, "couldn't write the chain marker "
                             "after a full backup (incrementals carry on; it is "
                             "rewritten on the next one)")
@@ -829,7 +840,8 @@ class Server:
             # clears a mismatched manifest, but on a full disk that clear can
             # fail -- extending the old chain then would mix two worlds.
             marker = self.read_chain_marker()
-            if marker != chain_id and chain_id == self._marker_repair_chain:
+            if marker != chain_id and chain_id == self._marker_repair_chain \
+                    and self._world_identity() == self._marker_repair_world:
                 self.log.info("Incremental backup: rewriting the chain marker "
                               "for chain %s", chain_id)
                 # Our own world either way, so the incremental goes ahead; but
@@ -1158,7 +1170,6 @@ class Server:
         warn = self.config.restore_warning_seconds
         mc_dir = self.config.minecraft_dir
         down = safe_abort = restored = relaunched = False
-        self._marker_repair_chain = ""   # the world is about to be replaced
         staging = old_world = summary = None
 
         # Prefer the STAGED path: extract into a sibling directory while the
@@ -1223,10 +1234,6 @@ class Server:
                 except Exception as e:
                     say(f"Pre-restore backup failed, aborting restore: {e}")
                     return
-                finally:
-                    # Its marker write may have failed and armed a repair;
-                    # the world it describes is about to be replaced.
-                    self._marker_repair_chain = ""
 
             # 2. Staged extraction, with the server still serving players.
             #    A failure here cannot hurt the live world: nothing has been
@@ -1288,6 +1295,9 @@ class Server:
             # 5. Put the restored world in place. Staged: two renames, about
             #    as long as it takes to say it. In-place: the wipe+extract
             #    that used to define the outage.
+            # A pending marker repair (e.g. the pre-restore backup's marker
+            # write failed) describes the world being replaced right now.
+            self._marker_repair_chain = ""
             if stage:
                 say("Swapping in the restored world...")
                 old_world = restore_core.swap_in_staging(
