@@ -149,11 +149,12 @@ class BotConfig:
 class AppConfig:
     """The whole config: every bot (each with its servers)."""
     bots: list = field(default_factory=list)      # list[BotConfig]
-    # Optional fixed low-disk thresholds (GB free) for every disk the servers
-    # use. None: derived from the size of the servers' full backups -- warn
-    # below room for 4 full backups, prune surplus backups below room for 2.
-    low_disk_warn_gb: float | None = None
-    low_disk_prune_gb: float | None = None
+    # Low-disk levels for every disk the servers use, each ("x", N) = N times
+    # the full backups of every server backing up to that disk, or ("gb", N)
+    # = N GB free. Warn below the first; prune surplus backups below the
+    # second. ("bad", raw) is reported by validate_config.
+    low_disk_warn: tuple = ("x", 4.0)
+    low_disk_prune: tuple = ("x", 2.0)
 
     def all_servers(self) -> list:
         return [s for b in self.bots for s in b.servers]
@@ -258,11 +259,41 @@ def _bot_from_dict(d: dict) -> BotConfig:
 
 
 def _app_from_dict(doc: dict) -> AppConfig:
-    warn = doc.get("low_disk_warn_gb")
-    prune = doc.get("low_disk_prune_gb")
     return AppConfig(bots=[_bot_from_dict(b) for b in (doc.get("bots") or [])],
-                     low_disk_warn_gb=None if warn is None else float(warn),
-                     low_disk_prune_gb=None if prune is None else float(prune))
+                     low_disk_warn=_disk_level(doc, "low_disk_warn", 4.0),
+                     low_disk_prune=_disk_level(doc, "low_disk_prune", 2.0))
+
+
+_LEVEL_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*[xX]\s*$")
+
+
+def _disk_level(doc: dict, key: str, default_x: float) -> tuple:
+    """Parse a low-disk level: "4x" (times the full backups on that disk) or
+    a number (GB free). Missing/null: the default multiple. The older
+    ``<key>_gb`` spelling is still read."""
+    raw = doc.get(key)
+    if raw is None:
+        raw = doc.get(key + "_gb")
+    if raw is None:
+        return ("x", default_x)
+    if isinstance(raw, bool):
+        return ("bad", raw)
+    if isinstance(raw, (int, float)):
+        return ("gb", float(raw))
+    if isinstance(raw, str):
+        m = _LEVEL_RE.match(raw)
+        if m:
+            return ("x", float(m.group(1)))
+        try:
+            return ("gb", float(raw.strip()))
+        except ValueError:
+            pass
+    return ("bad", raw)
+
+
+def describe_disk_level(level: tuple) -> str:
+    kind, n = level
+    return f"{n:g}x" if kind == "x" else f"{n:g} GB"
 
 
 # Track which server had no explicit minecraft_dir so validation can flag it
@@ -277,15 +308,17 @@ def validate_config(app: AppConfig) -> list:
     if not app.bots:
         problems.append('no bots configured (need at least one entry under "bots")')
 
-    if app.low_disk_warn_gb is not None and app.low_disk_warn_gb < 0:
-        problems.append("low_disk_warn_gb must be 0 or more")
-    if app.low_disk_prune_gb is not None and app.low_disk_prune_gb < 0:
-        problems.append("low_disk_prune_gb must be 0 or more")
-    if (app.low_disk_warn_gb is not None and app.low_disk_prune_gb is not None
-            and app.low_disk_warn_gb < app.low_disk_prune_gb):
+    for key, level in (("low_disk_warn", app.low_disk_warn),
+                       ("low_disk_prune", app.low_disk_prune)):
+        if level[0] == "bad" or level[1] < 0:
+            problems.append(f'{key} must be a multiple of the full backup size '
+                            f'like "2x", or a number of GB like 10 '
+                            f'(got {level[1]!r})')
+    warn, prune = app.low_disk_warn, app.low_disk_prune
+    if warn[0] == prune[0] != "bad" and warn[1] < prune[1]:
         problems.append(
-            f"low_disk_warn_gb ({app.low_disk_warn_gb:g}) is below "
-            f"low_disk_prune_gb ({app.low_disk_prune_gb:g}) -- the warning "
+            f"low_disk_warn ({describe_disk_level(warn)}) is below "
+            f"low_disk_prune ({describe_disk_level(prune)}) -- the warning "
             "must come before backups are pruned")
     seen_bots = set()
     seen_keys = {}

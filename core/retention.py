@@ -10,10 +10,11 @@ WHEN to prune and watches free disk space:
   last scheduled chain;
 - when a scheduled full is skipped because it wouldn't fit.
 
-Two levels per disk (``DiskPlan``):
-- WARN (default: room for 4 full backups of every server backing up there, or
-  ``low_disk_warn_gb``): the admin is alerted, nothing is deleted;
-- PRUNE (default: room for 2 full backups, or ``low_disk_prune_gb``): surplus
+Two levels per disk (``DiskPlan``), each a multiple of the full backups of
+every server backing up to that disk ("4x") or a number of GB:
+- WARN (``low_disk_warn``, default "4x"): the admin is alerted, nothing is
+  deleted;
+- PRUNE (``low_disk_prune``, default "2x"): surplus
   backups -- those beyond ``keep_full``, which the next scheduled prune would
   delete anyway -- are pruned at start-up and by the disk monitor, and the
   admin is told urgently if that can't bring the disk back above it.
@@ -30,7 +31,7 @@ from pathlib import Path
 
 from utils import restore_core
 from utils.backup_utils import RE_FULL, RE_INCR
-from utils.config import backup_exclude_names
+from utils.config import backup_exclude_names, describe_disk_level
 from utils.restore_core import format_size
 
 logger = logging.getLogger("diamondsign")
@@ -116,11 +117,11 @@ class DiskPlan:
     sizes are re-read at every check so thresholds follow growing fulls.
     """
 
-    def __init__(self, server_cfgs, warn_gb=None, prune_gb=None,
+    def __init__(self, server_cfgs, warn=("x", 4.0), prune=("x", 2.0),
                  world_bytes=None):
         self.servers = list(server_cfgs)
-        self.warn_bytes = None if warn_gb is None else int(warn_gb * GB)
-        self.prune_bytes = None if prune_gb is None else int(prune_gb * GB)
+        self.warn = warn or ("x", 4.0)
+        self.prune = prune or ("x", 2.0)
         self._world_bytes = world_bytes or _world_bytes
         self._world_cache: dict = {}
         self.backup_dev: dict = {}     # server name -> device of its backup_dir
@@ -158,33 +159,43 @@ class DiskPlan:
                 self._world_cache[cfg.name] = 0
         return self._world_cache[cfg.name]
 
-    def _room_for(self, dev, fulls: int):
-        """Free bytes for ``fulls`` full backups of every server backing up to
-        ``dev`` (at least one more of the biggest + 1 GB); None if none do."""
-        cfgs = self.devices[dev]["servers"]
-        if not cfgs:
-            return None
-        sizes = [self._server_bytes(c) for c in cfgs]
-        return max(sum(fulls * s for s in sizes),
-                   int(RECOVER_FACTOR * max(sizes)) + GB)
+    def full_bytes(self, dev):
+        """[size of one full backup] per server backing up to ``dev``."""
+        return [self._server_bytes(c) for c in self.devices[dev]["servers"]]
+
+    def _level_bytes(self, dev, level):
+        """A level in bytes: "Nx" = N x the full backups of every server
+        backing up to ``dev`` (None if none does); a GB number as is."""
+        kind, n = level
+        if kind == "gb":
+            return int(n * GB)
+        sizes = self.full_bytes(dev)
+        return int(n * sum(sizes)) if sizes else None
 
     def prune_need(self, dev):
         """Free bytes below which surplus backups on ``dev`` are pruned; None
         for a disk no server backs up to (nothing to prune there)."""
         if not self.devices[dev]["servers"]:
             return None
-        if self.prune_bytes is not None:
-            return self.prune_bytes
-        return self._room_for(dev, 2)
+        return self._level_bytes(dev, self.prune)
 
     def warn_need(self, dev) -> int:
         """Free bytes below which the admin is warned (never below the prune
         level: the warning comes first)."""
-        if self.warn_bytes is not None:
-            warn = self.warn_bytes
-        else:
-            warn = self._room_for(dev, 4) or NO_BACKUP_DISK_MIN
+        warn = self._level_bytes(dev, self.warn)
+        if warn is None:
+            warn = NO_BACKUP_DISK_MIN
         return max(warn, self.prune_need(dev) or 0)
+
+    def prune_level_too_low(self, dev):
+        """(prune level, biggest full) when the prune level is below the size
+        of one full backup on ``dev``: the disk can then sit too full for a
+        full backup without anything being pruned. None if fine."""
+        need = self.prune_need(dev)
+        sizes = self.full_bytes(dev)
+        if need is None or not sizes or need >= max(sizes):
+            return None
+        return need, max(sizes)
 
     # Kept for callers that mean "the prune level".
     need = prune_need
@@ -320,6 +331,22 @@ def check_disks(plan, bots, watch, now=None, prune=None) -> None:
                            f"be deleted automatically ({', '.join(names)} keep "
                            "their backup.keep_full newest full backups). Free some "
                            "space, or lower backup.keep_full.")
+                    logger.warning(msg)
+                    bot.alert_admins(msg)
+            too_low = plan.prune_level_too_low(dev)
+            for bot in bots:
+                names = [s.config.name for s in bot.servers
+                         if s.config.name in backing_names[dev]]
+                if names and watch.update(("setting", bot.config.name, dev),
+                                          0 if too_low else 2, 1, now) == "low":
+                    level, full = too_low
+                    msg = (f"\u26a0\ufe0f low_disk_prune "
+                           f"({describe_disk_level(plan.prune)} = "
+                           f"{format_size(level)} on {d['path']}) is below the "
+                           f"size of one full backup ({format_size(full)}). "
+                           "Old backups are only pruned once free space drops "
+                           "below it, so a full backup may not fit before that "
+                           "-- raise low_disk_prune (e.g. \"2x\").")
                     logger.warning(msg)
                     bot.alert_admins(msg)
             wlow, free, wneed = plan.warn_status(dev)

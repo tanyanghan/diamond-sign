@@ -818,8 +818,8 @@ def main():
     # process may run the other bots on the same disk) -- before any server
     # comes up, so the start-up prune already knows both.
     disk_plan = retention.DiskPlan(APP_CONFIG.all_servers(),
-                                   warn_gb=APP_CONFIG.low_disk_warn_gb,
-                                   prune_gb=APP_CONFIG.low_disk_prune_gb)
+                                   warn=APP_CONFIG.low_disk_warn,
+                                   prune=APP_CONFIG.low_disk_prune)
 
     bots = []
     for bcfg in bots_cfg:

@@ -108,10 +108,11 @@ identity (one Telegram bot and/or one Slack app) fronting a list of **servers**.
 ```jsonc
 {
   "version": 1,
-  "low_disk_warn_gb": null,           // GB free: warn the admin below this;
-                                         // null = room for 4 full backups
-  "low_disk_prune_gb": null,          // GB free: prune surplus old backups
-                                         // below this; null = room for 2
+  "low_disk_warn": "4x",              // warn the admin below this much free
+                                         // space: "4x" = 4 x the full backup
+                                         // size, or a number of GB (e.g. 50)
+  "low_disk_prune": "2x",             // prune surplus old backups below this
+                                         // ("2x", or GB); keep it >= "1x"
   "bots": [
     {
       "name": "default",                 // unique; namespaces this bot's auth
@@ -711,15 +712,20 @@ with a weekly schedule, about two days with a daily one.
   every disk the servers use (backups, worlds, the update download cache), at
   two levels:
 
-  | Level | Default (free space for… full backups of every server backing up to that disk) | Setting | Below it |
-  |---|---|---|---|
-  | Warn | 4 | `low_disk_warn_gb` | ⚠️ alert; nothing deleted |
-  | Prune | 2 (at least 1.1 × the biggest full + 1 GB) | `low_disk_prune_gb` | surplus old backups (beyond `keep_full`) are pruned and you're told what was freed; 🚨 if that isn't enough |
+  | Level | Setting (default) | Below it |
+  |---|---|---|
+  | Warn | `low_disk_warn` (`"4x"`) | ⚠️ alert; nothing deleted |
+  | Prune | `low_disk_prune` (`"2x"`) | surplus old backups (beyond `keep_full`) are pruned and you're told what was freed; 🚨 if that isn't enough |
 
-  Disks without backups warn below 2 GB. Alerts repeat at most daily, and
-  "disk space OK again" follows once it recovers (within the same bot run).
-  Both settings are top-level in `diamondsign.json`, in GB; `null` keeps the
-  automatic level, and the warn level can't be set below the prune level.
+  Each is either a multiple of the full backup size — `"2x"` is twice the
+  newest full backup of every server backing up to that disk, re-measured as
+  backups grow — or a plain number of GB free (`50`). Disks without backups
+  warn below 2 GB. Alerts repeat at most daily, and "disk space OK again"
+  follows once it recovers (within the same bot run). Both are top-level in
+  `diamondsign.json`; the warn level is never below the prune level. A prune
+  level below one full backup (`"0.5x"`, or too few GB) is reported daily:
+  the disk could then be too full for a full backup without anything being
+  pruned.
 - **Backup failures:** a failed full backup at once; incrementals or the
   off-server copy after two failures in a row; a broken backup chain (no chain,
   so incrementals are skipped) at once. Repeated at most daily, with a
