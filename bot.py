@@ -820,6 +820,8 @@ def main():
     disk_plan = retention.DiskPlan(APP_CONFIG.all_servers(),
                                    warn=APP_CONFIG.low_disk_warn,
                                    prune=APP_CONFIG.low_disk_prune)
+    for line in disk_plan.describe():
+        logger.info(line)
 
     bots = []
     for bcfg in bots_cfg:

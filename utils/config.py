@@ -16,6 +16,7 @@ Also hosts the world-layout helpers (``read_server_properties``,
 
 import json
 import os
+import math
 import re
 import shlex
 import sys
@@ -310,7 +311,8 @@ def validate_config(app: AppConfig) -> list:
 
     for key, level in (("low_disk_warn", app.low_disk_warn),
                        ("low_disk_prune", app.low_disk_prune)):
-        if level[0] == "bad" or level[1] < 0:
+        if level[0] == "bad" or not math.isfinite(level[1]) or level[1] < 0 \
+                or level[1] > (1000 if level[0] == "x" else 10 ** 6):
             problems.append(f'{key} must be a multiple of the full backup size '
                             f'like "2x", or a number of GB like 10 '
                             f'(got {level[1]!r})')

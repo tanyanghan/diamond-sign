@@ -845,7 +845,8 @@ class BedrockBackend(ServerBackend):
             # server is stopped: on a full disk the restore would fail anyway,
             # after needless downtime.
             problem = free_space_problem(
-                [self.config.minecraft_dir, self.config.backup_dir],
+                [bedrock_player.world_db_path(self.config.minecraft_dir),
+                 self.config.backup_dir],
                 2 * len(value))
             if problem:
                 status(f"Restore refused: {problem}. The server was not "

@@ -103,11 +103,33 @@ def full_backup_room(cfg, world_bytes=None) -> tuple:
     folder's size (uncompressed, so it errs on the safe side) + 1 GB; basis
     says which ("full" / "folder") for messages."""
     free = shutil.disk_usage(existing_ancestor(cfg.backup_dir)).free
+    staging = sidecar_staging_bytes(cfg)
     newest = newest_full_bytes(cfg.backup_dir, cfg.minecraft_dir.name)
     if newest is not None:
-        return free, int(RECOVER_FACTOR * newest) + GB, "full"
+        return free, int(RECOVER_FACTOR * newest) + staging + GB, "full"
     world = (world_bytes or _world_bytes)(cfg)
-    return free, world + GB, "folder"
+    return free, world + staging + GB, "folder"
+
+
+def sidecar_staging_bytes(cfg) -> int:
+    """Bedrock only: the player sidecar copies the whole world db into the
+    backup dir while the backup runs (full AND incremental), so a backup
+    needs that much more room. 0 on Java."""
+    if getattr(cfg, "edition", "") != "bedrock":
+        return 0
+    total = 0
+    worlds = cfg.minecraft_dir / "worlds"
+    try:
+        for db in worlds.glob("*/db"):
+            for f in db.iterdir():
+                try:
+                    if f.is_file():
+                        total += f.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
 
 
 def not_enough_room_message(cfg, free, need, basis) -> str:
@@ -228,6 +250,24 @@ class DiskPlan:
         free, need = self.free(dev), self.warn_need(dev)
         return free < need, free, need
 
+    def describe(self) -> list:
+        """One line per disk with backups: its levels right now."""
+        lines = []
+        for dev, d in self.devices.items():
+            if not d["servers"]:
+                continue
+            try:
+                lines.append(
+                    f"Disk {d['path']}: warn below "
+                    f"{format_size(self.warn_need(dev))} "
+                    f"(low_disk_warn {describe_disk_level(self.warn)}), prune "
+                    f"below {format_size(self.prune_need(dev))} (low_disk_prune "
+                    f"{describe_disk_level(self.prune)}), "
+                    f"{format_size(self.free(dev))} free")
+            except OSError:
+                pass
+        return lines
+
     def server_status(self, cfg) -> tuple:
         """(below the prune level, free, level) for the disk ``cfg`` backs up
         to."""
@@ -312,77 +352,85 @@ class DiskWatch:
 
 def check_disks(plan, bots, watch, now=None, prune=None) -> None:
     """One monitor pass, per device: below the PRUNE level, prune the running
-    servers that back up there (and alert urgently if still below it); below
-    the WARN level, alert each bot whose servers use the disk."""
+    servers that back up there (and alert urgently if a prune that actually
+    ran couldn't get back above it); below the WARN level, alert each bot
+    whose servers use the disk.
+
+    A disk is skipped for the pass while a local server backing up to it
+    holds its backup lock: a backup's temp zip dips free space for minutes
+    (and its scheduled prune follows), so judging the disk then would send
+    false alarms."""
     prune = prune or (lambda server: low_disk_prune(
-        server, plan, None, window=0, retry=5, label="Low-disk prune"))
-    backing_names = {}
+        server, plan, None, window=0, retry=0, label="Low-disk prune"))
     for dev, d in plan.devices.items():
-        backing_names[dev] = {c.name for c in d["servers"]}
+        backing = {c.name for c in d["servers"]}
+        local = [s for bot in bots for s in bot.servers
+                 if s.config.name in backing]
+        if any(s.backup_lock.locked() for s in local):
+            continue
+        pruned_ok = True
         try:
             low, free, need = plan.status(dev)
             if low:
-                for bot in bots:
-                    for server in bot.servers:
-                        if server.config.name in backing_names[dev]:
-                            try:
-                                prune(server)
-                            except Exception:
-                                server.log.exception("Low-disk prune failed")
+                for server in local:
+                    try:
+                        result = prune(server)
+                    except Exception:
+                        server.log.exception("Low-disk prune failed")
+                        result = {"skipped": "error"}
+                    if isinstance(result, dict) and \
+                            result.get("skipped") in ("busy", "error"):
+                        pruned_ok = False
                 low, free, need = plan.status(dev)
-            for bot in bots:
-                names = [s.config.name for s in bot.servers
-                         if s.config.name in backing_names[dev]]
-                if not names:
-                    continue
-                # Urgent: pruning can't get this disk above the prune level.
-                if watch.update(("prune", bot.config.name, dev), free,
-                                need if low else 0, now) == "low":
-                    msg = (f"\U0001f6a8 Disk critically low: {format_size(free)} "
-                           f"free on {d['path']}, below the prune level "
-                           f"({format_size(need)}), and no more old backups can "
-                           f"be deleted automatically ({', '.join(names)} keep "
-                           "their backup.keep_full newest full backups). Free some "
-                           "space, or lower backup.keep_full.")
-                    logger.warning(msg)
-                    bot.alert_admins(msg)
             too_low = plan.prune_level_too_low(dev)
-            for bot in bots:
-                names = [s.config.name for s in bot.servers
-                         if s.config.name in backing_names[dev]]
-                if names and watch.update(("setting", bot.config.name, dev),
-                                          0 if too_low else 2, 1, now) == "low":
-                    level, full = too_low
-                    msg = (f"\u26a0\ufe0f low_disk_prune "
-                           f"({describe_disk_level(plan.prune)} = "
-                           f"{format_size(level)} on {d['path']}) is below the "
-                           f"size of one full backup ({format_size(full)}). "
-                           "Old backups are only pruned once free space drops "
-                           "below it, so a full backup may not fit before that "
-                           "-- raise low_disk_prune (e.g. \"2x\").")
-                    logger.warning(msg)
-                    bot.alert_admins(msg)
-            wlow, free, wneed = plan.warn_status(dev)
+            wlow, wfree, wneed = plan.warn_status(dev)
         except OSError as e:
             logger.warning("Disk check of %s failed: %s", d["path"], e)
             continue
         pneed = plan.prune_need(dev)
         for bot in bots:
-            names = [s.config.name for s in bot.servers
+            users = [s.config.name for s in bot.servers
                      if s.config.name in d["users"]]
-            if not names:
+            if not users:
                 continue
-            verdict = watch.update((bot.config.name, dev), free, wneed, now)
+            # Urgent: a prune ran and the disk is still below the prune
+            # level. (A prune that couldn't run says nothing; the real level
+            # gives hysteresis, so a flicker around it doesn't re-alert.)
+            if pruned_ok and watch.update(("prune", bot.config.name, dev),
+                                          free, need or 0, now) == "low":
+                msg = (f"\U0001f6a8 Disk critically low: {format_size(free)} "
+                       f"free on {d['path']}, below the prune level "
+                       f"({format_size(need)}), and no more old backups can be "
+                       "deleted automatically (each server keeps its "
+                       "backup.keep_full newest full backups). Free some space, "
+                       f"or lower backup.keep_full. Used by: {', '.join(users)}.")
+                logger.warning(msg)
+                bot.alert_admins(msg)
+            backs_up_here = [n for n in users if n in backing]
+            if backs_up_here and watch.update(
+                    ("setting", bot.config.name, dev),
+                    0 if too_low else 2, 1, now) == "low":
+                level, full = too_low
+                msg = (f"\u26a0\ufe0f low_disk_prune "
+                       f"({describe_disk_level(plan.prune)} = "
+                       f"{format_size(level)} on {d['path']}) is below the "
+                       f"size of one full backup ({format_size(full)}). "
+                       "Old backups are only pruned once free space drops "
+                       "below it, so a full backup may not fit before that "
+                       "-- raise low_disk_prune (e.g. \"2x\").")
+                logger.warning(msg)
+                bot.alert_admins(msg)
+            verdict = watch.update((bot.config.name, dev), wfree, wneed, now)
             if verdict == "low":
                 prune_note = (f"; old backups are pruned below "
                               f"{format_size(pneed)}" if pneed else "")
-                msg = (f"⚠️ Low disk: {format_size(free)} free on "
+                msg = (f"\u26a0\ufe0f Low disk: {format_size(wfree)} free on "
                        f"{d['path']} (warning below {format_size(wneed)}"
-                       f"{prune_note}). Used by: {', '.join(names)}.")
+                       f"{prune_note}). Used by: {', '.join(users)}.")
                 logger.warning(msg)
                 bot.alert_admins(msg)
             elif verdict == "ok":
-                msg = (f"✅ Disk space OK again: {format_size(free)} free on "
+                msg = (f"\u2705 Disk space OK again: {format_size(wfree)} free on "
                        f"{d['path']}.")
                 logger.info(msg)
                 bot.alert_admins(msg)
@@ -462,7 +510,7 @@ def low_disk_prune(server, plan, base, *, window=STARTUP_PRUNE_WINDOW,
         if clock() >= deadline:
             server.log.warning("%s gave up: backups stayed busy for %d min",
                                label, window // 60)
-            return None
+            return {"skipped": "busy"}
         if result is not None:
             sleep(retry)
     if result.get("deleted"):

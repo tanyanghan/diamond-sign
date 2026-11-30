@@ -206,6 +206,13 @@ def discover_chains(backup_dir: Path, server_name: str | None = None) -> list:
     return group_by_chain(fulls, incrs)
 
 
+# CRC verdicts of full backups by (path, size, mtime): a prune that can't
+# make progress (a kept corrupt full, a disk below the prune level) runs
+# every 10 minutes, and re-reading multi-GB zips each time held backup_lock
+# for minutes, starving incrementals.
+_CRC_VERDICTS: dict = {}
+
+
 def prune_backups(backup_dir: Path, prefix: str, keep_full: int, *,
                   protect=(), verified=(), log=None) -> dict:
     """Delete old full backups beyond ``keep_full`` and the incrementals built
@@ -281,7 +288,11 @@ def prune_backups(backup_dir: Path, prefix: str, keep_full: int, *,
     def valid(name):
         if name in verified:
             return True
-        problem = validate_backup_zip(fulls[name]["path"])
+        e = fulls[name]
+        key = (str(e["path"]), e["size"], e["mtime"])
+        if key not in _CRC_VERDICTS:      # unchanged file: same verdict
+            _CRC_VERDICTS[key] = validate_backup_zip(e["path"])
+        problem = _CRC_VERDICTS[key]
         if problem is not None:
             result["problems"].append(f"corrupt: {name} is corrupt ({problem}) "
                                       "-- kept, not counted as a backup")

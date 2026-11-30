@@ -504,9 +504,13 @@ class JavaBackend(ServerBackend):
         tmp = None
         try:
             problem = free_space_problem(
-                [self.config.minecraft_dir, self.config.backup_dir])
+                [self._live_playerdata_dir(), self.config.backup_dir])
             if problem:
                 status(f"Restore refused: {problem}.")
+                return
+            if not Path(version["path"]).exists():
+                status("The selected backup is gone (pruned since it was "
+                       "listed?) -- pick again with /restore_player.")
                 return
             try:
                 if self.is_player_online(username):

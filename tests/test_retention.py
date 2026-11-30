@@ -1229,6 +1229,104 @@ def test_small_write_checks():
           f"Bedrock: refused before stopping the server ({msgs})")
 
 
+def test_disk_levels_review():
+    print("disk levels review round")
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t)
+        a, _ = make_server(root, name="A")
+        free = [GB]
+        plan = fake_plan([a.config], free, {"A": GB})    # prune 2 GB, warn 4 GB
+        sent = []
+        bot = types.SimpleNamespace(config=types.SimpleNamespace(name="bot"),
+                                    servers=[a], alert_admins=sent.append)
+        watch = retention.DiskWatch()
+        calls = []
+
+        # A backup in progress on that disk: no prune, no alerts this pass.
+        a.backup_lock.acquire()
+        try:
+            retention.check_disks(plan, [bot], watch, now=0, prune=calls.append)
+        finally:
+            a.backup_lock.release()
+        check(calls == [] and sent == [], "disk skipped while a backup runs")
+
+        # The prune couldn't run (busy): warning yes, urgent alert no.
+        retention.check_disks(plan, [bot], watch, now=10,
+                              prune=lambda s: {"skipped": "busy"})
+        check(not any("critically" in m for m in sent)
+              and any("Low disk" in m for m in sent),
+              f"busy prune: no urgent alert ({sent})")
+
+        # A prune ran and it's still low: urgent; then flicker above/below
+        # the level doesn't re-alert (hysteresis on the real level).
+        sent.clear()
+        retention.check_disks(plan, [bot], watch, now=20, prune=lambda s: None)
+        check(sum("critically" in m for m in sent) == 1, "urgent once a prune ran")
+        for i, f in enumerate([2.05 * GB, 1.9 * GB, 2.1 * GB, 1.95 * GB]):
+            free[0] = int(f)
+            retention.check_disks(plan, [bot], watch, now=30 + i,
+                                  prune=lambda s: None)
+        check(sum("critically" in m for m in sent) == 1,
+              "no repeat when free flickers around the prune level")
+
+    # Bedrock: the sidecar's db copy counts towards the room needed.
+    with tempfile.TemporaryDirectory() as t:
+        srv, _ = make_server(Path(t))
+        srv.config.edition = "bedrock"
+        db = srv.config.minecraft_dir / "worlds" / "w" / "db"
+        db.mkdir(parents=True)
+        (db / "000001.ldb").write_bytes(b"x" * 500_000)
+        check(retention.sidecar_staging_bytes(srv.config) == 500_000,
+              "Bedrock: world db size measured")
+        _, need, basis = retention.full_backup_room(srv.config)
+        check(need >= GB + 2 * 500_000, f"full room includes the db copy ({need - GB})")
+        srv.config.edition = "java"
+        check(retention.sidecar_staging_bytes(srv.config) == 0, "Java: nothing extra")
+
+    # Non-finite / absurd levels are rejected.
+    from utils import config as c
+    for bad in ("nan", "inf", "1e308", "infx", 1e308):
+        check(any("low_disk_warn must be" in p for p in c.validate_config(
+            c._app_from_dict({"bots": [], "low_disk_warn": bad}))),
+            f"{bad!r} rejected")
+
+    # CRC verdicts are reused for unchanged zips.
+    with tempfile.TemporaryDirectory() as t:
+        d = Path(t)
+        weeks = four_weeks(d)
+        a_corrupt = d / weeks[0][0]
+        corrupt(a_corrupt, T0)
+        reads = []
+        real = restore_core.validate_backup_zip
+        restore_core.validate_backup_zip = lambda path: reads.append(path.name) or real(path)
+        try:
+            prune(d, protect={weeks[3][0]})
+            first = list(reads)
+            prune(d, protect={weeks[3][0]})
+        finally:
+            restore_core.validate_backup_zip = real
+        check(first and reads == first, f"second prune re-read nothing ({reads})")
+
+    # Java /restore_player: a source pruned since listing -> refused before save-off.
+    import backends.java as bjava
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t)
+        msgs = []
+        fake = types.SimpleNamespace(
+            config=types.SimpleNamespace(name="mc", minecraft_dir=root,
+                                         backup_dir=root / "b"),
+            is_player_online=lambda u: False,
+            begin_save=lambda log: msgs.append("save-off"),
+            end_save=lambda log: msgs.append("save-on"),
+            _live_playerdata_dir=lambda: root)
+        bjava.JavaBackend.restore_player(
+            fake, "Steve", "u1", {"kind": "zip", "path": root / "gone.zip",
+                                  "entry": "x", "source": "s", "timestamp": "t"},
+            status_cb=msgs.append)
+        check("save-off" not in msgs and any("is gone" in m for m in msgs),
+              f"missing source refused before save-off ({msgs})")
+
+
 def test_validate_chain_full_disk():
     print("_validate_chain on a full disk")
     import importlib

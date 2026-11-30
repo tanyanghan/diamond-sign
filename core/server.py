@@ -914,7 +914,10 @@ class Server:
                     est += (mc_dir / rel).stat().st_size
                 except OSError:
                     pass
-            problem = free_space_problem([backup_dir], int(1.1 * est))
+            # Bedrock: the player sidecar stages a copy of the world db too.
+            from core.retention import sidecar_staging_bytes
+            problem = free_space_problem(
+                [backup_dir], int(1.1 * est) + sidecar_staging_bytes(self.config))
             if problem:
                 self.log.warning("Incremental backup skipped: %s", problem)
                 self.report("incremental", False, f"skipped: {problem} "
@@ -1269,6 +1272,10 @@ class Server:
                 except Exception as e:
                     say(f"Pre-restore backup failed, aborting restore: {e}")
                     return
+                # That backup used disk space the pre-flight counted as free.
+                restore_core.check_disk_space(
+                    chain, point_idx, staging or mc_dir,
+                    self.config.backup_dir, True, say)
 
             # 2. Staged extraction, with the server still serving players.
             #    A failure here cannot hurt the live world: nothing has been
