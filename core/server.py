@@ -561,6 +561,16 @@ class Server:
                     if "/db/" in str(p).replace("\\", "/")]
         if not db_files:
             return reset
+        # The build stages a copy of these db files in the backup dir. The
+        # sidecar is optional (per-player restore only): without room for the
+        # copy, skip it rather than fill the disk mid-backup.
+        problem = free_space_problem([self.config.backup_dir],
+                                     sum(n for _, n in db_files))
+        if problem:
+            self.log.warning("Player sidecar skipped: %s", problem)
+            log(f"Player sidecar skipped ({problem}): /restore_player can't "
+                "use this backup")
+            return reset
         try:
             # The build runs in a short-lived SUBPROCESS: the amulet/LevelDB
             # native layer retains memory across in-process open/close cycles
@@ -914,10 +924,7 @@ class Server:
                     est += (mc_dir / rel).stat().st_size
                 except OSError:
                     pass
-            # Bedrock: the player sidecar stages a copy of the world db too.
-            from core.retention import sidecar_staging_bytes
-            problem = free_space_problem(
-                [backup_dir], int(1.1 * est) + sidecar_staging_bytes(self.config))
+            problem = free_space_problem([backup_dir], int(1.1 * est))
             if problem:
                 self.log.warning("Incremental backup skipped: %s", problem)
                 self.report("incremental", False, f"skipped: {problem} "

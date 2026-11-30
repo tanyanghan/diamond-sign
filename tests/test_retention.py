@@ -1229,6 +1229,10 @@ def test_small_write_checks():
           f"Bedrock: refused before stopping the server ({msgs})")
 
 
+def _world_size(cfg):
+    return retention._world_bytes(cfg)
+
+
 def test_disk_levels_review():
     print("disk levels review round")
     with tempfile.TemporaryDirectory() as t:
@@ -1269,23 +1273,32 @@ def test_disk_levels_review():
         check(sum("critically" in m for m in sent) == 1,
               "no repeat when free flickers around the prune level")
 
-    # Bedrock: the sidecar's db copy counts towards the room needed.
+    # Bedrock: no room for the sidecar's db copy -> sidecar skipped, backup goes on.
+    import shutil as _shutil
     with tempfile.TemporaryDirectory() as t:
         srv, _ = make_server(Path(t))
         srv.config.edition = "bedrock"
         db = srv.config.minecraft_dir / "worlds" / "w" / "db"
         db.mkdir(parents=True)
-        (db / "000001.ldb").write_bytes(b"x" * 500_000)
-        check(retention.sidecar_staging_bytes(srv.config) == 500_000,
-              "Bedrock: world db size measured")
-        _, need, basis = retention.full_backup_room(srv.config)
-        check(need >= GB + 2 * 500_000, f"full room includes the db copy ({need - GB})")
-        srv.config.edition = "java"
-        check(retention.sidecar_staging_bytes(srv.config) == 0, "Java: nothing extra")
+        (db / "000001.ldb").write_bytes(b"x" * 1000)
+        msgs = []
+        real_usage = _shutil.disk_usage
+        _shutil.disk_usage = lambda p: types.SimpleNamespace(
+            total=GB, used=GB, free=50 * 1024 * 1024)
+        try:
+            out = srv.write_player_sidecar(None, [(db / "000001.ldb", 1000)],
+                                           True, msgs.append)
+        finally:
+            _shutil.disk_usage = real_usage
+        check(out == {} and any("sidecar skipped" in m for m in msgs),
+              f"sidecar skipped for lack of room, hashes reset ({msgs})")
+        _, need, _ = retention.full_backup_room(srv.config)
+        check(need == GB + _world_size(srv.config),
+              "full room doesn't count the optional db copy")
 
     # Non-finite / absurd levels are rejected.
     from utils import config as c
-    for bad in ("nan", "inf", "1e308", "infx", 1e308):
+    for bad in ("nan", "inf", "1e308", "infx", 1e308, 10 ** 400):
         check(any("low_disk_warn must be" in p for p in c.validate_config(
             c._app_from_dict({"bots": [], "low_disk_warn": bad}))),
             f"{bad!r} rejected")
@@ -1306,6 +1319,29 @@ def test_disk_levels_review():
         finally:
             restore_core.validate_backup_zip = real
         check(first and reads == first, f"second prune re-read nothing ({reads})")
+
+    # A replaced zip (same size, mtime preserved) is re-verified.
+    with tempfile.TemporaryDirectory() as t:
+        z = make_zip(Path(t) / "mc_20261101_040000.zip", {"a": "x" * 1000}, mtime=T0)
+        check(restore_core._cached_validation(z) is None, "valid at first")
+        size = z.stat().st_size
+        z.unlink()
+        z.write_bytes(bytes(size))
+        os.utime(z, (T0, T0))
+        check(restore_core._cached_validation(z) is not None,
+              "replaced copy with the same size and mtime is checked again")
+
+    # No local server backs up to the disk: no urgent alert from this process.
+    with tempfile.TemporaryDirectory() as t:
+        a, _ = make_server(Path(t), name="A")
+        plan = fake_plan([a.config], [GB], {"A": GB})
+        sent = []
+        bot = types.SimpleNamespace(config=types.SimpleNamespace(name="bot"),
+                                    servers=[], alert_admins=sent.append)
+        retention.check_disks(plan, [bot], retention.DiskWatch(), now=0,
+                              prune=lambda s: None)
+        check(not any("critically" in m for m in sent),
+              "another process's backups: no urgent alert here")
 
     # Java /restore_player: a source pruned since listing -> refused before save-off.
     import backends.java as bjava

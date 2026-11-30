@@ -103,33 +103,11 @@ def full_backup_room(cfg, world_bytes=None) -> tuple:
     folder's size (uncompressed, so it errs on the safe side) + 1 GB; basis
     says which ("full" / "folder") for messages."""
     free = shutil.disk_usage(existing_ancestor(cfg.backup_dir)).free
-    staging = sidecar_staging_bytes(cfg)
     newest = newest_full_bytes(cfg.backup_dir, cfg.minecraft_dir.name)
     if newest is not None:
-        return free, int(RECOVER_FACTOR * newest) + staging + GB, "full"
+        return free, int(RECOVER_FACTOR * newest) + GB, "full"
     world = (world_bytes or _world_bytes)(cfg)
-    return free, world + staging + GB, "folder"
-
-
-def sidecar_staging_bytes(cfg) -> int:
-    """Bedrock only: the player sidecar copies the whole world db into the
-    backup dir while the backup runs (full AND incremental), so a backup
-    needs that much more room. 0 on Java."""
-    if getattr(cfg, "edition", "") != "bedrock":
-        return 0
-    total = 0
-    worlds = cfg.minecraft_dir / "worlds"
-    try:
-        for db in worlds.glob("*/db"):
-            for f in db.iterdir():
-                try:
-                    if f.is_file():
-                        total += f.stat().st_size
-                except OSError:
-                    pass
-    except OSError:
-        pass
-    return total
+    return free, world + GB, "folder"
 
 
 def not_enough_room_message(cfg, free, need, basis) -> str:
@@ -368,7 +346,10 @@ def check_disks(plan, bots, watch, now=None, prune=None) -> None:
                  if s.config.name in backing]
         if any(s.backup_lock.locked() for s in local):
             continue
-        pruned_ok = True
+        # Urgent alert only after this process's own prune ran for every
+        # local server backing up here (none local: another process owns
+        # those backups and their pruning).
+        pruned_ok = bool(local)
         try:
             low, free, need = plan.status(dev)
             if low:

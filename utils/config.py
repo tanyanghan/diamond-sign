@@ -280,7 +280,10 @@ def _disk_level(doc: dict, key: str, default_x: float) -> tuple:
     if isinstance(raw, bool):
         return ("bad", raw)
     if isinstance(raw, (int, float)):
-        return ("gb", float(raw))
+        try:
+            return ("gb", float(raw))
+        except OverflowError:
+            return ("bad", raw)
     if isinstance(raw, str):
         m = _LEVEL_RE.match(raw)
         if m:

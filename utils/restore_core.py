@@ -23,6 +23,7 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -206,11 +207,37 @@ def discover_chains(backup_dir: Path, server_name: str | None = None) -> list:
     return group_by_chain(fulls, incrs)
 
 
-# CRC verdicts of full backups by (path, size, mtime): a prune that can't
-# make progress (a kept corrupt full, a disk below the prune level) runs
-# every 10 minutes, and re-reading multi-GB zips each time held backup_lock
-# for minutes, starving incrementals.
+# CRC verdicts of full backups: a prune that can't make progress (a kept
+# corrupt full, a disk below the prune level) runs every 10 minutes, and
+# re-reading multi-GB zips each time held backup_lock for minutes, starving
+# incrementals. Keyed by the file's full identity, re-checked daily (a file
+# can rot without changing), and only for files that could be read at all.
 _CRC_VERDICTS: dict = {}
+_CRC_TTL = 24 * 60 * 60
+
+
+def _fingerprint(path: Path):
+    st = path.stat()
+    return (str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
+            st.st_ctime_ns)
+
+
+def _cached_validation(path: Path):
+    try:
+        key = _fingerprint(path)
+    except OSError as e:
+        return f"unreadable ({e})"
+    hit = _CRC_VERDICTS.get(key)
+    if hit is not None and time.time() - hit[0] < _CRC_TTL:
+        return hit[1]
+    problem = validate_backup_zip(path)
+    try:
+        unchanged = _fingerprint(path) == key
+    except OSError:
+        unchanged = False
+    if unchanged and not (problem or "").startswith("unreadable"):
+        _CRC_VERDICTS[key] = (time.time(), problem)
+    return problem
 
 
 def prune_backups(backup_dir: Path, prefix: str, keep_full: int, *,
@@ -288,11 +315,7 @@ def prune_backups(backup_dir: Path, prefix: str, keep_full: int, *,
     def valid(name):
         if name in verified:
             return True
-        e = fulls[name]
-        key = (str(e["path"]), e["size"], e["mtime"])
-        if key not in _CRC_VERDICTS:      # unchanged file: same verdict
-            _CRC_VERDICTS[key] = validate_backup_zip(e["path"])
-        problem = _CRC_VERDICTS[key]
+        problem = _cached_validation(fulls[name]["path"])
         if problem is not None:
             result["problems"].append(f"corrupt: {name} is corrupt ({problem}) "
                                       "-- kept, not counted as a backup")
