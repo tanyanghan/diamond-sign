@@ -424,6 +424,7 @@ def make_server(root: Path, name="mc", keep=2, prefix=None):
         minecraft_dir=mc, backup_dir=root / "backups", data_dir=root / f"data_{name}",
         keep_full=keep, backup_copy_cmd="", backup_schedule="weekly")
     srv = Server(cfg)
+    srv.backend = types.SimpleNamespace(is_available=lambda: True)
     alerts = []
     srv.alert = alerts.append
     return srv, alerts
@@ -650,6 +651,9 @@ def test_scheduled_full():
         def fake_backup(status_cb=None, offline=False):
             p = full(srv.config.backup_dir, "mc", "20261129_040000", time.time())
             made.append(p)
+            # Like the real one: the new full becomes the chain's base, so only
+            # the base read BEFORE the backup can protect weeks[2].
+            srv.save_manifest({}, chain_id="new", base_full=p.name)
             return str(p)
         srv.run_backup = fake_backup
         srv.backup_lock.acquire()
@@ -657,10 +661,135 @@ def test_scheduled_full():
         path = retention.run_scheduled_full(srv, progress.append, lock_wait=5)
         left = [n for n in names(srv.config.backup_dir) if "_incr_" not in n]
         check(path is not None and path.name == made[0].name, "waited, then ran")
-        check(left == sorted([weeks[2][0], weeks[3][0], made[0].name])
-              or left == sorted([weeks[2][0], made[0].name]),
-              f"new full + pre-backup base kept ({left})")
-        check(weeks[2][0] in left, "the base read before run_backup survives")
+        check(left == sorted([weeks[2][0], made[0].name]),
+              f"new full + the base read before run_backup kept, the more "
+              f"recently used weeks[3] goes ({left})")
+
+        srv._report_state.clear()
+        srv.backend = types.SimpleNamespace(is_available=lambda: False)
+        check(retention.run_scheduled_full(srv, progress.append) is None
+              and "isn't running" in alerts[-1],
+              "server down: skipped and reported")
+
+
+def test_round1_fixes():
+    print("review round 1")
+    # Corrupt full below the cut-off: kept and reported, not deleted.
+    with tempfile.TemporaryDirectory() as t:
+        d = Path(t)
+        a = full(d, "mc", "20261101_040000", T0)
+        corrupt(a, T0)
+        full(d, "mc", "20261108_040000", T0 + 1000)
+        c = full(d, "mc", "20261115_040000", T0 + 2000).name
+        r = prune(d, protect={c})
+        check(a.name in names(d) and not r["deleted"]
+              and any("corrupt" in x for x in r["problems"]),
+              f"corrupt old full kept + reported ({r})")
+
+    # Damaged deflate data counts as corrupt instead of crashing.
+    with tempfile.TemporaryDirectory() as t:
+        z = Path(t) / "mc_20261101_040000.zip"
+        with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("big", "abc" * 50000)
+        raw = bytearray(z.read_bytes())
+        for i in range(60, len(raw) // 2):   # inside the deflate stream
+            raw[i] ^= 0xFF
+        z.write_bytes(bytes(raw))
+        check(backup_utils.validate_backup_zip(z) is not None,
+              "damaged compressed data -> reported, not raised")
+
+    # Non-object / non-name metadata makes the base undeterminable.
+    with tempfile.TemporaryDirectory() as t:
+        d = Path(t)
+        weeks = four_weeks(d)
+        incr(d, "mc", weeks[0][1], "20261101_070000", "", T0 + 300,
+             meta='{"base_full": []}')
+        before = names(d)
+        prune(d, protect={weeks[3][0]})
+        check(names(d) == before, "odd _meta.json -> nothing deleted")
+
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t)
+        srv, alerts = make_server(root)
+        mc = srv.config.minecraft_dir
+        (mc / "level.dat").write_text("v1")
+        srv.save_manifest({}, chain_id="c1", base_full="mc_x.zip")
+        srv.write_chain_marker("c2")
+        seen = []
+        srv.report = lambda cap, ok, detail="", now=None: seen.append((cap, ok))
+        check(srv.run_incremental_backup() is None and ("chain", False) in seen
+              and not srv.config.backup_dir.exists(),
+              "marker != manifest chain: incremental skipped, chain reported")
+
+        # A manifest that can't advance withdraws the zip it just published.
+        srv.write_chain_marker("c1")
+        seen.clear()
+        srv.backend = types.SimpleNamespace(
+            is_available=lambda: True, begin_save=lambda l: None,
+            files_ready=lambda l: [], end_save=lambda l: None,
+            checkpoint_open_sessions=lambda: None)
+
+        def full_disk(*a, **k):
+            raise OSError(28, "No space left on device")
+        srv.save_manifest = full_disk
+        srv.run_incremental_backup()
+        left = names(srv.config.backup_dir) if srv.config.backup_dir.exists() else []
+        check(left == [] and ("incremental", False) in seen
+              and ("chain", True) in seen,
+              f"zip withdrawn when its manifest can't be saved ({left}, {seen})")
+
+    # Bedrock full without db files resets the dedup hashes.
+    with tempfile.TemporaryDirectory() as t:
+        srv, _ = make_server(Path(t))
+        srv.config.edition = "bedrock"
+        check(srv.write_player_sidecar(None, [], True, print) == {},
+              "Bedrock full, empty snapshot -> reset")
+        check(srv.write_player_sidecar(None, [(Path("w/level.dat"), 1)], True,
+                                       print) == {},
+              "Bedrock full, no db files -> reset")
+        check(srv.write_player_sidecar(None, [], False, print) is None,
+              "incremental leaves the state alone")
+
+    # Same backup dir reached through two spellings still clashes.
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t)
+        a, _ = make_server(root / "x", name="A", prefix="world")
+        b, _ = make_server(root / "y", name="B", prefix="world")
+        a.config.backup_dir.mkdir(parents=True)
+        b.config.backup_dir = root / "y" / ".." / "x" / "backups"
+        check(set(retention.name_clashes([a.config, b.config])) == {"A", "B"},
+              "same directory, different path -> clash")
+
+    # Start-up prune re-checks the disk before deleting.
+    with tempfile.TemporaryDirectory() as t:
+        srv, _ = make_server(Path(t))
+        four_weeks(srv.config.backup_dir)
+        calls = [0]
+
+        def status(cfg):
+            calls[0] += 1
+            return (calls[0] == 1, GB, 2 * GB)   # low once, then recovered
+        plan = types.SimpleNamespace(server_status=status)
+        check(retention.startup_prune(srv, plan, "") is None
+              and len(names(srv.config.backup_dir)) == 12,
+              "disk recovered before the prune -> nothing deleted")
+
+    # A prune that raises (e.g. flock on a NAS) alerts and doesn't propagate.
+    with tempfile.TemporaryDirectory() as t:
+        srv, alerts = make_server(Path(t))
+        four_weeks(srv.config.backup_dir)
+        import core.server as server_mod
+        real = server_mod.prune_lock
+
+        def broken(*a, **k):
+            raise OSError(37, "No locks available")
+        server_mod.prune_lock = broken
+        try:
+            r = srv.prune_backups()
+        finally:
+            server_mod.prune_lock = real
+        check(r == {"skipped": "error"} and "couldn't be pruned" in alerts[-1],
+              f"prune error -> alert, no exception ({r})")
 
 
 def test_validate_chain_full_disk():
@@ -770,8 +899,10 @@ def test_incremental_skips_not_failures():
         srv, alerts = make_server(Path(t))
         seen = []
         real = Server.report
-        srv.report = lambda cap, ok, detail="", now=None: seen.append((cap, ok))
+        srv.report = lambda cap, ok, detail="", now=None: (
+            cap == "incremental" and seen.append((cap, ok)))
         srv.save_manifest({}, chain_id="c1", base_full="mc_x.zip")
+        srv.write_chain_marker("c1")
         srv.backend = types.SimpleNamespace(is_available=lambda: True)
         check(srv.run_incremental_backup() is None and seen == [],
               "no changes: nothing reported")

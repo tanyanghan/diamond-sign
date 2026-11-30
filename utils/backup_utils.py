@@ -454,6 +454,8 @@ def validate_backup_zip(path: Path) -> str | None:
         return f"not a valid zip ({e})"
     except OSError as e:
         return f"unreadable ({e})"
+    except Exception as e:  # zlib.error, EOFError, ... from damaged data
+        return f"damaged ({type(e).__name__}: {e})"
     return None
 
 

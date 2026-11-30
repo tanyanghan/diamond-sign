@@ -194,10 +194,14 @@ def name_clashes(server_cfgs) -> dict:
     groups: dict = {}
     for cfg in server_cfgs:
         try:
-            d = cfg.backup_dir.resolve()
+            st = os.stat(cfg.backup_dir)
+            d = ("inode", st.st_dev, st.st_ino)  # bind mounts / symlinks alike
         except OSError:
-            d = cfg.backup_dir.absolute()
-        groups.setdefault((str(d), cfg.minecraft_dir.name), []).append(cfg.name)
+            try:
+                d = ("path", str(cfg.backup_dir.resolve()))
+            except OSError:
+                d = ("path", str(cfg.backup_dir.absolute()))
+        groups.setdefault((d, cfg.minecraft_dir.name), []).append(cfg.name)
     out = {}
     for names in groups.values():
         if len(names) > 1:
@@ -324,6 +328,13 @@ def startup_prune(server, plan, base, *, window=STARTUP_PRUNE_WINDOW,
     protect = {base} if base else set()
     while True:
         result = None
+        try:
+            still_low = plan.server_status(cfg)[0]
+        except OSError:
+            still_low = True
+        if not still_low:   # e.g. another server's prune freed the space
+            server.log.info("Start-up prune: disk no longer low, nothing to do")
+            return None
         if server.backup_lock.acquire(timeout=retry):
             try:
                 result = server.prune_backups(extra_protect=protect)
@@ -367,6 +378,11 @@ def run_scheduled_full(server, progress, *, lock_wait=SCHEDULED_LOCK_WAIT):
     """One scheduled full backup, then retention. ``progress(msg)`` goes to
     the admins. Returns the new zip's path, or None."""
     cfg = server.config
+    if not server.backend.is_available():
+        server.log.warning("Scheduled backup skipped: backend not available")
+        server.report("full", False, "the scheduled full backup was skipped: "
+                      f"{cfg.name} isn't running")
+        return None
     if not server.backup_lock.acquire(timeout=lock_wait):
         server.log.warning("Scheduled backup skipped: another backup held the "
                            "lock for %d min", lock_wait // 60)

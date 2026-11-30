@@ -383,6 +383,15 @@ class Server:
             return {"skipped": "disabled"}
         if not self.retention_enabled:
             return {"skipped": "name clash"}
+        try:
+            return self._prune_locked(keep, extra_protect, verified, blocking)
+        except Exception as e:
+            self.log.exception("Retention failed")
+            self.alert_limited("error", f"\u26a0\ufe0f {self.config.name}: old "
+                               f"backups couldn't be pruned ({e}).")
+            return {"skipped": "error"}
+
+    def _prune_locked(self, keep, extra_protect, verified, blocking):
         backup_dir = self.config.backup_dir
         with prune_lock(backup_dir, blocking=blocking) as got:
             if not got:
@@ -407,8 +416,13 @@ class Server:
         for problem in result["problems"]:
             self.log.warning("Retention: %s", problem)
         if result["problems"]:
-            self.alert_limited("problems", "\u26a0\ufe0f Backup pruning: "
-                               + "; ".join(result["problems"]))
+            # Rate-limited per set of problem kinds, so a standing "corrupt
+            # full" notice can't hide a new "couldn't delete".
+            kinds = sorted({p.split(":", 1)[0] for p in result["problems"]})
+            self.alert_limited("problems:" + ",".join(kinds),
+                               f"\u26a0\ufe0f {self.config.name} backup pruning: "
+                               + "; ".join(p.split(": ", 1)[-1]
+                                           for p in result["problems"]))
         return result
 
     def read_chain_marker(self) -> str:
@@ -502,8 +516,10 @@ class Server:
         kept zip has.
         """
         reset = {} if full_backup else None
-        if self.config.edition != EDITION_BEDROCK or not ready:
+        if self.config.edition != EDITION_BEDROCK:
             return None
+        if not ready:
+            return reset
         try:
             from utils import bedrock_player
         except Exception as e:
@@ -512,7 +528,7 @@ class Server:
         db_files = [(p, n) for (p, n) in ready
                     if "/db/" in str(p).replace("\\", "/")]
         if not db_files:
-            return None
+            return reset
         try:
             # The build runs in a short-lived SUBPROCESS: the amulet/LevelDB
             # native layer retains memory across in-process open/close cycles
@@ -781,6 +797,18 @@ class Server:
                 self.report("chain", False, "incremental backups are skipped: no "
                             "backup chain established -- run /backup")
                 return None
+            # The world must still be the one this chain describes. Start-up
+            # clears a mismatched manifest, but on a full disk that clear can
+            # fail -- extending the old chain then would mix two worlds.
+            marker = self.read_chain_marker()
+            if marker != chain_id:
+                self.log.warning("Incremental backup skipped: chain marker %s "
+                                 "doesn't match manifest chain %s",
+                                 marker or "(missing)", chain_id)
+                self.report("chain", False, "incremental backups are skipped: the "
+                            "world no longer matches the backup chain -- run /backup")
+                return None
+            self.report("chain", True)
 
             # First pass: quick scan to see if anything changed at all
             new_manifest = build_file_manifest(mc_dir, backup_dir,
@@ -859,9 +887,6 @@ class Server:
 
                 zip_path = finalize_backup_zip(tmp_path, zip_path, log_fn=inc_log)
                 tmp_path = None
-                # Dedup state only once the zip holding that sidecar exists.
-                if player_hashes is not None:
-                    self.save_player_state(player_hashes)
                 # Same trim as the full-backup path, for consistency — the
                 # incremental zips verified here were small in the
                 # investigation and showed little cost, but this keeps both
@@ -878,7 +903,19 @@ class Server:
                 # re-captures everything this one held (a superset) — a lost or
                 # discarded incremental self-heals instead of leaving a hole in
                 # the chain. Do not reorder.
-                self.save_manifest(new_manifest, chain_id=chain_id, base_full=base_full)
+                try:
+                    self.save_manifest(new_manifest, chain_id=chain_id,
+                                       base_full=base_full)
+                except BaseException:
+                    # Withdraw the zip: the next incremental diffs against the
+                    # old baseline, so it re-captures everything this one held.
+                    # Kept, this zip would record a file the next one couldn't
+                    # see deleted -- a restore past it would resurrect it.
+                    zip_path.unlink(missing_ok=True)
+                    raise
+                # Dedup state only once the zip and its baseline are committed.
+                if player_hashes is not None:
+                    self.save_player_state(player_hashes)
                 self.report("incremental", True)
 
             finally:

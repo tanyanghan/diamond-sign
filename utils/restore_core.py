@@ -251,14 +251,20 @@ def prune_backups(backup_dir: Path, prefix: str, keep_full: int, *,
     undetermined = []
     for chain_id, members in chain_members.items():
         members.sort(key=lambda e: e["timestamp"])
-        bases = {read_incr_meta(m["path"]).get("base_full") for m in members}
-        if len(bases) == 1 and None not in bases and "" not in bases:
+        bases = set()
+        for m in members:
+            meta = read_incr_meta(m["path"])
+            base = meta.get("base_full") if isinstance(meta, dict) else None
+            bases.add(base if isinstance(base, str) and base.endswith(".zip")
+                      else None)
+        if len(bases) == 1 and None not in bases:
             chain_base[chain_id] = bases.pop()
         else:
             undetermined.append(chain_id)
     if undetermined:
         result["problems"].append(
-            f"can't tell which full backup chain(s) {', '.join(sorted(undetermined))} "
+            f"chain: can't tell which full backup chain(s) "
+            f"{', '.join(sorted(undetermined))} "
             "belong to (unreadable or conflicting _meta.json) -- no full backup "
             "deleted until that's resolved")
         return result
@@ -277,8 +283,8 @@ def prune_backups(backup_dir: Path, prefix: str, keep_full: int, *,
             return True
         problem = validate_backup_zip(fulls[name]["path"])
         if problem is not None:
-            result["problems"].append(f"{name} is corrupt ({problem}) -- kept, "
-                                      "not counted as a backup")
+            result["problems"].append(f"corrupt: {name} is corrupt ({problem}) "
+                                      "-- kept, not counted as a backup")
             return False
         return True
 
@@ -300,11 +306,11 @@ def prune_backups(backup_dir: Path, prefix: str, keep_full: int, *,
             keep.add(name)                    # corrupt: neither counted nor deleted
     if counted < keep_full:
         result["problems"].append(
-            f"only {counted} valid full backup(s) of {keep_full} wanted -- "
+            f"few: only {counted} valid full backup(s) of {keep_full} wanted -- "
             "nothing deleted")
         return result
 
-    doomed = [n for n in ranked if n not in keep]
+    doomed = [n for n in ranked if n not in keep and valid(n)]
     for name in doomed:
         for chain_id, base in chain_base.items():
             if base != name:
@@ -315,7 +321,7 @@ def prune_backups(backup_dir: Path, prefix: str, keep_full: int, *,
                     member["path"].unlink()
                 except OSError as e:
                     result["problems"].append(
-                        f"couldn't delete {member['path'].name} ({e}) -- "
+                        f"delete: couldn't delete {member['path'].name} ({e}) -- "
                         "stopped pruning")
                     return result
                 result["deleted"].append(member["path"].name)
@@ -324,7 +330,7 @@ def prune_backups(backup_dir: Path, prefix: str, keep_full: int, *,
         try:
             fulls[name]["path"].unlink()
         except OSError as e:
-            result["problems"].append(f"couldn't delete {name} ({e}) -- "
+            result["problems"].append(f"delete: couldn't delete {name} ({e}) -- "
                                       "stopped pruning")
             return result
         result["deleted"].append(name)

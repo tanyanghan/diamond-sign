@@ -635,11 +635,6 @@ def _start_scheduled_backup(server, bot) -> None:
                         target.strftime("%Y-%m-%d %H:%M"))
             time.sleep(wait)
 
-            if not server.backend.is_available():
-                logger.warning("[%s] Scheduled backup skipped: backend not available",
-                               server.config.name)
-                continue
-
             # Wait our turn: run one scheduled backup at a time process-wide.
             # Try without blocking first only so we can log when we're actually
             # queued behind another server's backup; then block until it's ours.
