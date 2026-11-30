@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 
 from utils import restore_core
+from utils.backup_utils import prune_lock
 from utils.config import load_config, backup_exclude_names, ConfigError
 
 
@@ -270,6 +271,9 @@ def main():
     parser.add_argument("--target-dir", help="override the restore target dir")
     parser.add_argument("--dry-run", action="store_true",
                         help="preview without writing files")
+    parser.add_argument("--no-lock", action="store_true",
+                        help="don't take the backup folder's lock (only with "
+                             "the bot stopped, where locking isn't possible)")
     args = parser.parse_args()
 
     (backup_dir, target_dir, manifest_path, exclude, copy_cmd,
@@ -279,6 +283,34 @@ def main():
         print(f"Error: backup directory not found: {backup_dir}", file=sys.stderr)
         sys.exit(1)
 
+    # Hold the bot's prune lock for the whole run, so it can't delete the
+    # chain this restore is reading. (Best run with the bot stopped anyway.)
+    lock, got = None, True
+    if not args.no_lock:
+        try:
+            lock = prune_lock(backup_dir)
+            got = lock.__enter__()
+        except OSError as e:
+            # Without the lock the bot could delete part of this chain mid-
+            # restore, so don't guess.
+            print(f"Error: couldn't lock {backup_dir} against the bot's backup "
+                  f"pruning ({e}). Stop the bot and re-run with --no-lock.",
+                  file=sys.stderr)
+            sys.exit(1)
+    try:
+        if not got:
+            print("The bot is pruning old backups in this folder right now -- "
+                  "retry in a minute.", file=sys.stderr)
+            sys.exit(1)
+        _restore(args, backup_dir, target_dir, manifest_path, exclude, copy_cmd,
+                 preserve, establish, server_name)
+    finally:
+        if lock is not None:
+            lock.__exit__(None, None, None)
+
+
+def _restore(args, backup_dir, target_dir, manifest_path, exclude, copy_cmd,
+             preserve, establish, server_name):
     chains = restore_core.discover_chains(backup_dir, server_name)
     if not chains:
         print("No restorable backup chains found (need at least one full backup).")

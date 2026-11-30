@@ -29,8 +29,9 @@ from pathlib import Path
 
 from .backup_utils import (
     CHAIN_MARKER_NAME, META_FILES, RE_FULL, RE_INCR,
-    backup_tmp_path, build_file_manifest, finalize_backup_zip, new_chain_id,
-    run_copy_command, validate_backup_zip,
+    atomic_write_json, backup_tmp_path, build_file_manifest, finalize_backup_zip,
+    is_full_name,
+    new_chain_id, run_copy_command, validate_backup_zip,
 )
 
 logger = logging.getLogger("diamondsign")
@@ -203,6 +204,139 @@ def discover_chains(backup_dir: Path, server_name: str | None = None) -> list:
     """
     fulls, incrs = scan_backups(backup_dir, server_name)
     return group_by_chain(fulls, incrs)
+
+
+def prune_backups(backup_dir: Path, prefix: str, keep_full: int, *,
+                  protect=(), verified=(), log=None) -> dict:
+    """Delete old full backups beyond ``keep_full`` and the incrementals built
+    on them. Returns ``{"deleted": [names], "freed": bytes, "problems": [str]}``.
+
+    Called with the server's ``backup_lock`` and the prune lock held. What is
+    kept, and why:
+    - Fulls are ranked by LAST USE -- the full's own mtime or the newest
+      incremental of any chain on it, whichever is later (not the timestamp in
+      the name: a re-based restore full is named after the restore point, and
+      a merged restore's chain keeps riding on an old full). Ties: the name's
+      timestamp.
+    - Every name in ``protect`` (the current chain's base, a just-made full) is
+      always kept, but counts toward ``keep_full`` only if it is a valid zip;
+      then the ranking is walked newest-first, keeping valid fulls until
+      ``keep_full`` are counted. A full that fails verification is neither
+      counted nor deleted (it is reported). Names in ``verified`` were just
+      CRC-checked and aren't re-read.
+    - If fewer than ``keep_full`` valid fulls exist, nothing is deleted.
+    - A chain goes only when all its members name the same base and this
+      prune deletes that base. A chain whose base is already gone is kept (on
+      Bedrock its _players.json sidecars still serve /restore_player). If any
+      chain's base can't be determined (unreadable or conflicting _meta.json),
+      no full is deleted at all this run -- it might be the one it needs.
+    - A doomed chain's incrementals go newest-first and the prune stops at the
+      first one it can't delete, so an interrupted run leaves a gap-free chain.
+    """
+    def say(msg):
+        if log:
+            log(msg)
+
+    result = {"deleted": [], "freed": 0, "problems": []}
+    if keep_full <= 0 or not backup_dir.is_dir():
+        return result
+    fulls, incrs = scan_backups(backup_dir, prefix)
+    if len(fulls) <= keep_full:
+        return result
+
+    # Chains: chain_id -> members (oldest first) and their agreed base.
+    chain_members: dict = {}
+    for incr in incrs:
+        chain_members.setdefault(incr["chain_id"], []).append(incr)
+    chain_base: dict = {}
+    undetermined = []
+    for chain_id, members in chain_members.items():
+        members.sort(key=lambda e: e["timestamp"])
+        bases = set()
+        for m in members:
+            meta = read_incr_meta(m["path"])
+            base = meta.get("base_full") if isinstance(meta, dict) else None
+            bases.add(base if is_full_name(base, prefix) else None)
+        if len(bases) == 1 and None not in bases:
+            chain_base[chain_id] = bases.pop()
+        else:
+            undetermined.append(chain_id)
+    if undetermined:
+        result["problems"].append(
+            f"chain: can't tell which full backup chain(s) "
+            f"{', '.join(sorted(undetermined))} "
+            "belong to (unreadable or conflicting _meta.json) -- no full backup "
+            "deleted until that's resolved")
+        return result
+
+    # Last use of each full.
+    last_use = {name: e["mtime"] for name, e in fulls.items()}
+    for chain_id, base in chain_base.items():
+        if base in last_use:
+            newest = max(m["mtime"] for m in chain_members[chain_id])
+            last_use[base] = max(last_use[base], newest)
+    ranked = sorted(fulls, key=lambda n: (last_use[n], fulls[n]["timestamp"]),
+                    reverse=True)
+
+    def valid(name):
+        if name in verified:
+            return True
+        problem = validate_backup_zip(fulls[name]["path"])
+        if problem is not None:
+            result["problems"].append(f"corrupt: {name} is corrupt ({problem}) "
+                                      "-- kept, not counted as a backup")
+            return False
+        return True
+
+    keep = set()
+    counted = 0
+    for name in ranked:                       # protected first, in rank order
+        if name in protect:
+            keep.add(name)
+            counted += valid(name)
+    for name in ranked:
+        if counted >= keep_full:
+            break
+        if name in keep:
+            continue
+        if valid(name):
+            keep.add(name)
+            counted += 1
+        else:
+            keep.add(name)                    # corrupt: neither counted nor deleted
+    if counted < keep_full:
+        result["problems"].append(
+            f"few: only {counted} valid full backup(s) of {keep_full} wanted -- "
+            "nothing deleted")
+        return result
+
+    doomed = [n for n in ranked if n not in keep and valid(n)]
+    for name in doomed:
+        for chain_id, base in chain_base.items():
+            if base != name:
+                continue
+            for member in sorted(chain_members[chain_id],
+                                 key=lambda e: e["timestamp"], reverse=True):
+                try:
+                    member["path"].unlink()
+                except OSError as e:
+                    result["problems"].append(
+                        f"delete: couldn't delete {member['path'].name} ({e}) -- "
+                        "stopped pruning")
+                    return result
+                result["deleted"].append(member["path"].name)
+                result["freed"] += member["size"]
+                say(f"Pruned {member['path'].name}")
+        try:
+            fulls[name]["path"].unlink()
+        except OSError as e:
+            result["problems"].append(f"delete: couldn't delete {name} ({e}) -- "
+                                      "stopped pruning")
+            return result
+        result["deleted"].append(name)
+        result["freed"] += fulls[name]["size"]
+        say(f"Pruned {name}")
+    return result
 
 
 def validate_chain_files(chain: dict, point_idx: int) -> list[str]:
@@ -464,8 +598,9 @@ def _write_full_of_restored(target_dir: Path, backup_dir: Path, server: str,
                     "player(s)")
         except Exception as e:
             log(f"Player sidecar skipped ({e})")
-    finalize_backup_zip(full_tmp, full_path, log_fn=log)
-    return full_name
+    # The published name can differ (a same-second clash takes the next
+    # second's): the chain must be based on the file that actually exists.
+    return finalize_backup_zip(full_tmp, full_path, log_fn=log).name
 
 
 def _restored_world_sidecar(target_dir: Path, backup_dir: Path):
@@ -814,7 +949,9 @@ def restore_chain(chain: dict, point_idx: int, target_dir: Path, *,
                                     json.dumps(final_deletions, indent=2))
                     zf.writestr("_meta.json", json.dumps({
                         "chain_id": chain_id, "base_full": full_zip.name}))
-                finalize_backup_zip(merged_tmp, merged_path, log_fn=log)
+                merged_path = finalize_backup_zip(merged_tmp, merged_path,
+                                                  log_fn=log)
+                merged_name = merged_path.name
                 run_copy_command(merged_path, copy_cmd, log_fn=log_fn)
 
         # Chain marker in the world dir.
@@ -827,9 +964,11 @@ def restore_chain(chain: dict, point_idx: int, target_dir: Path, *,
         # Rebuild the manifest so the next incremental diffs against this state.
         files = build_file_manifest(target_dir, backup_dir, exclude_names)
         if manifest_path is not None:
-            manifest_path.write_text(json.dumps(
-                {"chain_id": chain_id, "base_full": base_full_name,
-                 "files": files}))
+            # Atomic: a restore on a nearly full disk must not leave a
+            # half-written manifest (retention would pause on it).
+            atomic_write_json(manifest_path,
+                              {"chain_id": chain_id, "base_full": base_full_name,
+                               "files": files})
         log(f"New chain {chain_id} established ({len(files)} files, "
             f"base {base_full_name})")
         return {"full": full_zip.name,

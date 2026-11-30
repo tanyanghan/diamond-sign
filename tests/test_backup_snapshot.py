@@ -144,10 +144,12 @@ def test_full_backup_baseline_predates_save_on():
                 log=types.SimpleNamespace(info=lambda *a, **k: None,
                                           exception=lambda *a, **k: None),
                 write_player_sidecar=lambda *a, **k: None,
-                write_chain_marker=lambda chain_id: None,
+                write_chain_marker=lambda chain_id: True,
+                report=lambda *a, **k: None,
+                _report_copy=lambda *a, **k: None,
                 save_manifest=lambda files, chain_id, base_full:
                     saved.update(files=files))
-            server_mod.Server.run_backup(srv)
+            server_mod.Server._run_backup(srv, None, False)
 
             region = "world/region/r.0.0.mca"
             check(saved.get("files", {}).get(region) == T0 + 1000,

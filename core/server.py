@@ -25,8 +25,10 @@ from core.state import load_achievements, load_deaths, uuid_by_name
 from core.presence import reconcile_online
 from utils.backup_utils import (
     CHAIN_MARKER_NAME, META_FILES,
-    backup_tmp_path, build_file_manifest, clean_stale_tmp, finalize_backup_zip,
-    log_mem, new_chain_id, process_rss_mb, run_copy_command, trim_memory,
+    atomic_write_json, backup_tmp_path, build_file_manifest, clean_stale_tmp,
+    is_full_name,
+    finalize_backup_zip, log_mem, new_chain_id, process_rss_mb, prune_lock,
+    run_copy_command, trim_memory,
     wait_for_settle,
 )
 from utils.config import backup_exclude_names, EDITION_BEDROCK
@@ -104,6 +106,23 @@ class Server:
         # players that changed.
         self.player_state_path = self._data_path("bedrock_player_state.json")
 
+        # Admin alerts about this server's backups (bot.py points this at
+        # bot.alert_admins). report() tracks failures per capability so a run
+        # of failures alerts once, and a later success says so.
+        self.alert = lambda msg: None
+        self._report_lock = threading.Lock()
+        self._report_state: dict = {}
+        # Cleared by bot.py when another server shares this backup dir and
+        # zip-name prefix: pruning would then see that server's zips as ours.
+        self.retention_enabled = True
+        # Set ONLY when the marker write after this process's own full
+        # failed: that chain's world is the one just zipped, so the next
+        # incremental repairs the marker instead of pausing. Cleared by a
+        # successful marker write and whenever the world is replaced
+        # (restore, update) -- a mismatch then still means "not our world".
+        self._marker_repair_chain = ""
+        self._marker_repair_world = None
+
         # Player-facing state (populated by load_state() once the backend is set):
         # the {player_id: name} registry (backend-sourced), plus recorded
         # achievements and deaths keyed by player id.
@@ -159,6 +178,21 @@ class Server:
             except Exception:
                 self.log.exception("Failed to load backup_manifest.json")
         return "", "", {}
+
+    def read_manifest_base(self) -> str:
+        """The current chain's base full, read strictly for retention: "" when
+        there is no manifest or it names no chain (both normal), and an
+        exception when it exists but can't be read -- pruning must then not
+        guess what to protect. (load_manifest returns the same empty answer
+        for missing, cleared and corrupt.)"""
+        try:
+            text = self.manifest_path.read_text()
+        except FileNotFoundError:
+            return ""
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError("backup_manifest.json is not a JSON object")
+        return data.get("base_full") or ""
 
     def load_installed_version(self) -> dict:
         """What server build is installed: ``{source, mc_version, build, ...}``.
@@ -277,23 +311,150 @@ class Server:
             self.log.exception("Failed to write installed_version.json")
 
     def save_manifest(self, files: dict, chain_id: str, base_full: str) -> None:
-        """Write the manifest with the current chain state and file mtimes."""
-        with open(self.manifest_path, "w") as f:
-            json.dump({"chain_id": chain_id, "base_full": base_full,
-                       "files": files}, f)
+        """Write the manifest with the current chain state and file mtimes.
+        Atomic: a failed write (a full disk) leaves the previous file whole."""
+        atomic_write_json(self.manifest_path, {"chain_id": chain_id,
+                                               "base_full": base_full,
+                                               "files": files})
 
-    def write_chain_marker(self, chain_id: str) -> None:
+    def _world_identity(self):
+        """(device, inode) of the world directory: a directory swapped in
+        by hand while the bot runs has a different one."""
+        try:
+            st = os.stat(self.config.minecraft_dir)
+            return (st.st_dev, st.st_ino)
+        except OSError:
+            return None
+
+    def write_chain_marker(self, chain_id: str) -> bool:
         """Write chain ID to the chain marker (CHAIN_MARKER_NAME) in the world dir.
 
         This marker file lets the bot detect on startup if the server state
         was replaced while it was offline (e.g., manual restore). If the marker
         doesn't match the manifest's chain_id, the chain is considered invalid.
+        Returns False (logged) if it couldn't be written.
         """
+        tmp = self.chain_marker_path.with_name(
+            self.chain_marker_path.name + ".tmp")
         try:
-            with open(self.chain_marker_path, "w") as f:
-                f.write(chain_id)
+            tmp.write_text(chain_id)
+            os.replace(tmp, self.chain_marker_path)
+            self._marker_repair_chain = ""
+            return True
         except Exception:
             self.log.exception("Failed to write chain marker")
+            try:
+                tmp.unlink(missing_ok=True)  # else it lands in the next backup
+            except OSError:
+                pass
+            return False
+
+    # --- Admin alerts about backups -------------------------------------------
+    # Consecutive failures before an alert: one failed full or broken chain
+    # matters at once; a single failed incremental or copy is often a blip
+    # that the next run (minutes later) fixes.
+    _REPORT_TRIGGER = {"full": 1, "incremental": 2, "copy": 2, "chain": 1}
+    _REPORT_LABEL = {"full": "Full backup", "incremental": "Incremental backups",
+                     "copy": "Off-server backup copy", "chain": "Backup chain"}
+    _REALERT_SECONDS = 24 * 60 * 60
+
+    def report(self, capability: str, ok: bool, detail: str = "",
+               now: float | None = None) -> None:
+        """Record a backup outcome. Failures alert once they reach the
+        capability's trigger, then at most daily; the next success of the
+        SAME capability after an alert sends a recovery message."""
+        now = time.time() if now is None else now
+        label = self._REPORT_LABEL.get(capability, capability)
+        msg = None
+        with self._report_lock:
+            st = self._report_state.setdefault(
+                capability, {"fails": 0, "alerted": False, "last": 0.0})
+            if ok:
+                if st["alerted"]:
+                    msg = f"\u2705 {label} working again."
+                st.update(fails=0, alerted=False)
+            else:
+                st["fails"] += 1
+                due = not st["alerted"] or now - st["last"] >= self._REALERT_SECONDS
+                if st["fails"] >= self._REPORT_TRIGGER.get(capability, 1) and due:
+                    st.update(alerted=True, last=now)
+                    msg = f"\u26a0\ufe0f {label} failed: {detail}"
+        if msg:
+            self.alert(msg)
+
+    def alert_limited(self, key: str, msg: str, now: float | None = None) -> None:
+        """Alert, but at most once a day per ``key`` (retention problems that
+        recur on every prune)."""
+        now = time.time() if now is None else now
+        with self._report_lock:
+            last = self._report_state.get(("limited", key), 0.0)
+            if last and now - last < self._REALERT_SECONDS:
+                return
+            self._report_state[("limited", key)] = now
+        self.alert(msg)
+
+    # --- Retention ---------------------------------------------------------------
+
+    def prune_backups(self, extra_protect=(), verified=(), blocking=False,
+                      still_needed=None):
+        """Delete full backups beyond ``backup.keep_full`` and the incrementals
+        built on them (see restore_core.prune_backups for what is kept).
+
+        Call with ``backup_lock`` held. Returns the prune result dict, or
+        ``{"skipped": reason}``. The manifest is re-read here, under the lock:
+        a /restore since the caller looked may have moved the current chain."""
+        keep = self.config.keep_full
+        if keep <= 0:
+            return {"skipped": "disabled"}
+        if not self.retention_enabled:
+            return {"skipped": "name clash"}
+        try:
+            return self._prune_locked(keep, extra_protect, verified, blocking,
+                                      still_needed)
+        except Exception as e:
+            self.log.exception("Retention failed")
+            self.alert_limited("error", f"\u26a0\ufe0f {self.config.name}: old "
+                               f"backups couldn't be pruned ({e}).")
+            return {"skipped": "error"}
+
+    def _prune_locked(self, keep, extra_protect, verified, blocking,
+                      still_needed):
+        backup_dir = self.config.backup_dir
+        with prune_lock(backup_dir, blocking=blocking) as got:
+            if not got:
+                return {"skipped": "busy"}
+            # Decided under the shared lock: another server's prune of the
+            # same disk can't free the space between this check and ours.
+            if still_needed is not None and not still_needed():
+                return {"skipped": "not needed"}
+            try:
+                base = self.read_manifest_base()
+            except Exception as e:
+                self.log.warning("Retention paused: backup_manifest.json "
+                                 "unreadable (%s)", e)
+                self.alert_limited(
+                    "manifest", "\u26a0\ufe0f Old backups are not being pruned: "
+                    "backup_manifest.json is unreadable. Delete it and the next "
+                    "full backup starts a new chain.")
+                return {"skipped": "manifest unreadable"}
+            protect = set(extra_protect)
+            if base:
+                protect.add(base)
+            result = restore_core.prune_backups(
+                backup_dir, self.config.minecraft_dir.name, keep,
+                protect=protect, verified=set(verified),
+                log=lambda m: self.log.info("Retention: %s", m))
+        for problem in result["problems"]:
+            self.log.warning("Retention: %s", problem)
+        if result["problems"]:
+            # Rate-limited per set of problem kinds, so a standing "corrupt
+            # full" notice can't hide a new "couldn't delete".
+            kinds = sorted({p.split(":", 1)[0] for p in result["problems"]})
+            self.alert_limited("problems:" + ",".join(kinds),
+                               f"\u26a0\ufe0f {self.config.name} backup pruning: "
+                               + "; ".join(p.split(": ", 1)[-1]
+                                           for p in result["problems"]))
+        return result
 
     def read_chain_marker(self) -> str:
         """Read the chain ID from the chain marker; '' if it doesn't exist."""
@@ -368,7 +529,7 @@ class Server:
         with self.session_lock:
             self.session_xuids.intersection_update(online_xuids)
 
-    def write_player_sidecar(self, zf, ready, full_backup: bool, log) -> None:
+    def write_player_sidecar(self, zf, ready, full_backup: bool, log):
         """Embed the _players.json sidecar into an open Bedrock backup zip.
 
         No-op for Java or when there's no snapshot file set. Generates the
@@ -377,18 +538,28 @@ class Server:
         changed-only), and never fails the backup — if the amulet libs are
         missing it just logs and skips, so per-player restore is unavailable for
         that zip but the backup is otherwise complete.
+
+        Returns the dedup hashes to commit with ``save_player_state`` ONCE THE
+        ZIP IS FINALIZED (None: leave the state alone). Committing earlier let
+        a failed zip make later incrementals skip players whose only snapshot
+        it held. A full whose sidecar fails returns {} -- reset, so the next
+        incremental carries everyone rather than dedup against a baseline no
+        kept zip has.
         """
-        if self.config.edition != EDITION_BEDROCK or not ready:
-            return
+        reset = {} if full_backup else None
+        if self.config.edition != EDITION_BEDROCK:
+            return None
+        if not ready:
+            return reset
         try:
             from utils import bedrock_player
         except Exception as e:
             log(f"Player sidecar skipped (amulet libs unavailable: {e})")
-            return
+            return reset
         db_files = [(p, n) for (p, n) in ready
                     if "/db/" in str(p).replace("\\", "/")]
         if not db_files:
-            return
+            return reset
         try:
             # The build runs in a short-lived SUBPROCESS: the amulet/LevelDB
             # native layer retains memory across in-process open/close cycles
@@ -404,16 +575,17 @@ class Server:
             prev = {} if full_backup else self.load_player_state()
             filtered, new_hashes = bedrock_player.filter_sidecar_changed(sidecar, prev)
             zf.writestr(bedrock_player.SIDECAR_NAME, json.dumps(filtered))
-            self.save_player_state(new_hashes)
             rss_after = process_rss_mb()
             rss_note = (f", RSS {rss_before:.0f}->{rss_after:.0f} MB"
                         if rss_before and rss_after else "")
             log(f"Player sidecar: {len(filtered['players'])} player(s) "
                 f"({len(new_hashes)} total{rss_note})")
             self.maybe_learn_player(filtered, log)
+            return new_hashes
         except Exception as e:
             self.log.exception("Player sidecar generation failed")
             log(f"Player sidecar generation failed: {e}")
+            return reset
 
     # --- Full backup --------------------------------------------------------
 
@@ -437,7 +609,24 @@ class Server:
         down (e.g. restore_world's probe): the files are quiescent, so the
         save freeze/flush is skipped entirely — its console commands would
         otherwise be typed into the shell prompt now owning the server's pane.
+
+        Returns the published zip's path (its name may differ from the one
+        picked at the start: finalize never overwrites a same-second name).
+        Every outcome is reported (``report("full", ...)``) for admin alerts.
         """
+        try:
+            if not self.backend.is_available():
+                raise RuntimeError(f"can't reach {self.config.name}'s console "
+                                   "(server not running, or its RCON / tmux "
+                                   "session isn't set up)")
+            path = self._run_backup(status_cb, offline)
+        except Exception as e:
+            self.report("full", False, str(e))
+            raise
+        self.report("full", True)
+        return path
+
+    def _run_backup(self, status_cb, offline):
         backup_dir = self.config.backup_dir
 
         def status(msg):
@@ -445,11 +634,8 @@ class Server:
             if status_cb:
                 status_cb(msg)
 
-        if not self.backend.is_available():
-            raise RuntimeError("Server backend not available")
-
         backup_dir.mkdir(parents=True, exist_ok=True)
-        clean_stale_tmp(backup_dir, log_fn=status)
+        clean_stale_tmp(backup_dir, self.config.minecraft_dir.name, log_fn=status)
         log_mem("full:start", status)
 
         # Step 1: Freeze the world and flush pending writes (edition-specific).
@@ -463,9 +649,10 @@ class Server:
         dir_name = mc_dir.name
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         final_path = backup_dir / f"{dir_name}_{timestamp}.zip"
-        # Built at <name>.zip.tmp, then CRC-verified and renamed into place —
-        # a crash mid-write leaves invisible debris, never a bad .zip.
+        # Built at a unique temp name, then CRC-verified and published — a
+        # crash mid-write leaves invisible debris, never a bad .zip.
         tmp_path = backup_tmp_path(final_path)
+        player_hashes = None
         backup_dir_resolved = backup_dir.resolve()
 
         try:
@@ -529,12 +716,14 @@ class Server:
                         rel = str(fp.relative_to(mc_dir)).replace("\\", "/")
                         _add_world_file_to_zip(zf, fp, rel, ready_map)
                 # Bedrock: embed the full player-data sidecar (baseline).
-                self.write_player_sidecar(zf, ready, full_backup=True, log=status)
+                player_hashes = self.write_player_sidecar(
+                    zf, ready, full_backup=True, log=status)
             # Isolates the raw file-write loop + sidecar from what follows
             # (CRC verify, offsite copy) — a jump here vs. later localizes
             # which phase grew.
             log_mem("full:zipped", status)
-            finalize_backup_zip(tmp_path, final_path, log_fn=status)
+            # The published name may differ (same-second clash): use it.
+            final_path = finalize_backup_zip(tmp_path, final_path, log_fn=status)
             # CRC-verifying a Bedrock zip (many small entries) was found to
             # leave native allocator memory behind that Python's GC can't
             # reach (log_mem's object count already returns to baseline —
@@ -544,6 +733,9 @@ class Server:
             log_mem("full:finalized", status)
             size_mb = final_path.stat().st_size / (1024 * 1024)
             status(f"Backup saved: {final_path.name} ({size_mb:.1f} MB)")
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)  # don't leave GBs of debris
+            raise
         finally:
             # Step 3: Always resume normal saving, even if zip fails (unless
             # nothing was frozen — offline skipped begin_save, and a `save
@@ -552,7 +744,8 @@ class Server:
                 self.backend.end_save(status)
 
         # Step 4: Copy off-server if configured (e.g., rsync to NAS/cloud)
-        run_copy_command(final_path, self.config.backup_copy_cmd, log_fn=status)
+        self._report_copy(run_copy_command(final_path, self.config.backup_copy_cmd,
+                                           log_fn=status), final_path)
         log_mem("full:copied", status)
 
         # Step 5: Start a new incremental chain
@@ -573,13 +766,34 @@ class Server:
             chain_id = new_chain_id(backup_dir)
             self.save_manifest(baseline, chain_id=chain_id,
                                base_full=final_path.name)
-            self.write_chain_marker(chain_id)
-            self.log.info("Backup: new chain %s established (base: %s)",
-                        chain_id, final_path.name)
-        except Exception:
+            # Dedup state only once the new chain is the live one: with the
+            # manifest unsaved, incrementals continue the OLD chain and must
+            # not skip players whose only copy is in this standalone full.
+            if player_hashes is not None:
+                self.save_player_state(player_hashes)
+            if self.write_chain_marker(chain_id):
+                self.log.info("Backup: new chain %s established (base: %s)",
+                              chain_id, final_path.name)
+                self.report("chain", True)
+            else:
+                self._marker_repair_chain = chain_id
+                self._marker_repair_world = self._world_identity()
+                self.report("chain", False, "couldn't write the chain marker "
+                            "after a full backup (incrementals carry on; it is "
+                            "rewritten on the next one)")
+        except Exception as e:
             self.log.exception("Failed to reset incremental manifest after full backup")
+            self.report("chain", False, f"couldn't record the new backup chain "
+                        f"({e}) -- incrementals won't run until a full backup "
+                        "succeeds")
 
         return str(final_path)
+
+    def _report_copy(self, ok, path) -> None:
+        """Report an off-server copy outcome (None: no copy configured)."""
+        if ok is not None:
+            self.report("copy", ok, f"backup.copy_cmd failed for {path.name} "
+                        "(see the bot log)")
 
     # --- Incremental backup -------------------------------------------------
 
@@ -607,8 +821,10 @@ class Server:
             self.log.info("Incremental backup skipped: another backup is in progress")
             return None
 
+        tmp_path = None
         try:
             mc_dir = self.config.minecraft_dir
+            marker_ok = True
             chain_id, base_full, old_files = self.load_manifest()
 
             # A chain must be established (by a full backup or restore) before
@@ -617,7 +833,42 @@ class Server:
             if not chain_id:
                 self.log.warning("Incremental backup skipped: no chain established. "
                                "Run a full backup first.")
+                self.report("chain", False, "incremental backups are skipped: no "
+                            "backup chain established -- run /backup")
                 return None
+            # The world must still be the one this chain describes. Start-up
+            # clears a mismatched manifest, but on a full disk that clear can
+            # fail -- extending the old chain then would mix two worlds.
+            marker = self.read_chain_marker()
+            if marker != chain_id and chain_id == self._marker_repair_chain \
+                    and self._world_identity() == self._marker_repair_world:
+                self.log.info("Incremental backup: rewriting the chain marker "
+                              "for chain %s", chain_id)
+                # Our own world either way, so the incremental goes ahead; but
+                # the chain only counts as recovered once the marker is down
+                # (a restart would otherwise still see the stale one).
+                marker_ok = self.write_chain_marker(chain_id)
+                marker = chain_id
+            if marker != chain_id:
+                self.log.warning("Incremental backup skipped: chain marker %s "
+                                 "doesn't match manifest chain %s",
+                                 marker or "(missing)", chain_id)
+                self.report("chain", False, "incremental backups are skipped: the "
+                            "world no longer matches the backup chain -- run /backup")
+                return None
+            if not is_full_name(base_full, mc_dir.name) \
+                    or not (backup_dir / base_full).is_file():
+                self.log.warning("Incremental backup skipped: the chain's full "
+                                 "backup %s is missing", base_full or "(none)")
+                self.report("chain", False, "incremental backups are skipped: the "
+                            f"chain's full backup {base_full or '(none)'} is missing "
+                            "-- run /backup")
+                return None
+            if marker_ok:
+                self.report("chain", True)
+            else:
+                self.report("chain", False, "couldn't rewrite the chain marker "
+                            "(incremental backups carry on)")
 
             # First pass: quick scan to see if anything changed at all
             new_manifest = build_file_manifest(mc_dir, backup_dir,
@@ -637,7 +888,7 @@ class Server:
 
             backup_dir.mkdir(parents=True, exist_ok=True)
             inc_log = lambda msg: self.log.info("Incremental backup: %s", msg)
-            clean_stale_tmp(backup_dir, log_fn=inc_log)
+            clean_stale_tmp(backup_dir, mc_dir.name, log_fn=inc_log)
 
             # Freeze the world state and flush pending writes (edition-specific)
             # — ensures we zip consistent file state, not partially-written files.
@@ -664,7 +915,7 @@ class Server:
                 changed, deleted = _diff_manifest(old_files, new_manifest)
 
                 # Build the incremental zip with chain ID in the filename.
-                # Built at .zip.tmp, then CRC-verified and renamed into place:
+                # Built at a temp name, then CRC-verified and published:
                 # the 20260711_181302 incident was a bot killed mid-write here
                 # (during the sidecar), leaving a truncated .zip that silently
                 # poisoned the chain until a restore hit it days later.
@@ -691,9 +942,11 @@ class Server:
                     zf.writestr("_meta.json", json.dumps({
                         "chain_id": chain_id, "base_full": base_full}))
                     # Bedrock: embed the changed-only player-data sidecar.
-                    self.write_player_sidecar(zf, ready, full_backup=False, log=inc_log)
+                    player_hashes = self.write_player_sidecar(
+                        zf, ready, full_backup=False, log=inc_log)
 
-                finalize_backup_zip(tmp_path, zip_path, log_fn=inc_log)
+                zip_path = finalize_backup_zip(tmp_path, zip_path, log_fn=inc_log)
+                tmp_path = None
                 # Same trim as the full-backup path, for consistency — the
                 # incremental zips verified here were small in the
                 # investigation and showed little cost, but this keeps both
@@ -710,7 +963,20 @@ class Server:
                 # re-captures everything this one held (a superset) — a lost or
                 # discarded incremental self-heals instead of leaving a hole in
                 # the chain. Do not reorder.
-                self.save_manifest(new_manifest, chain_id=chain_id, base_full=base_full)
+                try:
+                    self.save_manifest(new_manifest, chain_id=chain_id,
+                                       base_full=base_full)
+                except BaseException:
+                    # Withdraw the zip: the next incremental diffs against the
+                    # old baseline, so it re-captures everything this one held.
+                    # Kept, this zip would record a file the next one couldn't
+                    # see deleted -- a restore past it would resurrect it.
+                    zip_path.unlink(missing_ok=True)
+                    raise
+                # Dedup state only once the zip and its baseline are committed.
+                if player_hashes is not None:
+                    self.save_player_state(player_hashes)
+                self.report("incremental", True)
 
             finally:
                 # Always resume normal saving
@@ -721,8 +987,10 @@ class Server:
             self.backend.checkpoint_open_sessions()
 
             # Copy off-server if configured
-            run_copy_command(zip_path, self.config.backup_copy_cmd,
-                             log_fn=lambda msg: self.log.info("Incremental backup: %s", msg))
+            self._report_copy(run_copy_command(
+                zip_path, self.config.backup_copy_cmd,
+                log_fn=lambda msg: self.log.info("Incremental backup: %s", msg)),
+                zip_path)
             # Single extra checkpoint (not one per phase, unlike the full-
             # backup path): this runs every 5 min, so more granularity here
             # would multiply production log volume for comparatively small
@@ -732,8 +1000,11 @@ class Server:
 
             return str(zip_path)
 
-        except Exception:
+        except Exception as e:
             self.log.exception("Incremental backup failed")
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            self.report("incremental", False, str(e) or type(e).__name__)
             return None
         finally:
             self.backup_lock.release()
@@ -1024,6 +1295,9 @@ class Server:
             # 5. Put the restored world in place. Staged: two renames, about
             #    as long as it takes to say it. In-place: the wipe+extract
             #    that used to define the outage.
+            # A pending marker repair (e.g. the pre-restore backup's marker
+            # write failed) describes the world being replaced right now.
+            self._marker_repair_chain = ""
             if stage:
                 say("Swapping in the restored world...")
                 old_world = restore_core.swap_in_staging(

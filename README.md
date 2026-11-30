@@ -155,6 +155,8 @@ identity (one Telegram bot and/or one Slack app) fronting a list of **servers**.
             "schedule": "daily",         // daily | weekly (Mon) | monthly (1st)
             "hour": 4,                   // 0–23, scheduled-backup hour
             "copy_cmd": "",              // off-server copy; "{file}" → zip path
+            "keep_full": 2,              // full backups kept (+ their incrementals);
+                                         // 0 = never delete old backups
             "pre_restore_backup": false, // /restore: back up current world first
             "restore_warning_seconds": 15,
             "incremental": { "enabled": true, "interval_minutes": 15 }
@@ -615,6 +617,7 @@ preserved through backup and restore.
 | `schedule` | `daily`, `weekly` (Monday), or `monthly` (1st) | `daily` |
 | `hour` | Hour of day (0–23) for the scheduled backup | `4` |
 | `copy_cmd` | Shell command to copy the zip off-server; `{file}` → the full zip path | *(empty — disabled)* |
+| `keep_full` | Full backups to keep, with the incrementals built on them (see [Retention](#retention-and-disk-space)); `0` keeps everything | `2` |
 | `pre_restore_backup` | `/restore`: take a full backup of the current world before wiping it | `false` |
 | `restore_warning_seconds` | `/restore`: in-game warning lead time before the stop | `15` |
 | `incremental.enabled` | Enable incrementals while players are online | `false` |
@@ -662,6 +665,52 @@ until the next full backup. File naming:
 
 - Full: `servername_20260401_040000.zip`
 - Incremental: `servername_incr_a1b2c3d4_20260401_041500.zip` (includes the chain ID)
+
+### Retention and disk space
+
+Old backups are deleted automatically so the disk doesn't fill up. Each server
+keeps its **`backup.keep_full` (default 2) most recently used full backups**,
+with every incremental built on them; older fulls go, together with their
+incrementals. That is about `keep_full` × the schedule of history: two weeks
+with a weekly schedule, about two days with a daily one.
+
+- **When:** right after each *scheduled* full backup succeeds, and at start-up
+  only if the backup disk is low. `/backup`, `/update_server` and `/restore`
+  never prune, so they can leave extra fulls until the next scheduled backup
+  (two `/backup`s in a row must not delete the chain you're on).
+- **What is always kept:** the current chain's full backup (even when a restore
+  moved the chain onto an old one), and the full just made. "Most recently
+  used" means the latest of the full's own file time and its newest
+  incremental — so copy backups with `cp -p`/`rsync -t` if you move them.
+- **What is never deleted:** a full backup that fails its integrity check
+  (it's reported, and doesn't count toward `keep_full`); incrementals whose full
+  is already gone (on Bedrock they still serve `/restore_player`); anything when
+  a chain's full can't be determined, or fewer than `keep_full` good fulls
+  exist; other servers' backups; off-server copies (`copy_cmd` targets).
+- **Disk space needed:** room for `keep_full + 1` fulls — the new one is written
+  before the old ones are deleted. If a scheduled full won't fit (less than
+  1.1 × the last full + 1 GB free) it is skipped, old backups are pruned, and
+  the admin is told; `keep_full: 1` plus a bot restart frees the most.
+- Two servers whose backups would have the same names in the same `backup.dir`
+  (same `minecraft_dir` folder name) can't be told apart, so retention is off
+  for both and the admin is told — give one its own `backup.dir`.
+- Use `restore.py` with the bot stopped; if the bot is pruning that folder at
+  the time, `restore.py` refuses and asks you to retry. Where the folder can't
+  be locked at all (some network mounts), it stops; with the bot stopped, run
+  it again with `--no-lock`.
+
+**Alerts to the admin** (Telegram/Slack DM):
+
+- **Low disk:** checked every 10 minutes on every disk the servers use (backups,
+  worlds, the update download cache). A disk is low when it has less free space
+  than **two full backups** of every server backing up to it (at least 1.1 × the
+  biggest full + 1 GB; 2 GB for disks without backups). Repeated at most daily;
+  a "disk space OK again" message follows once it recovers. Set a top-level
+  `"low_disk_warn_gb": 10` in `diamondsign.json` to use a fixed threshold.
+- **Backup failures:** a failed full backup at once; incrementals or the
+  off-server copy after two failures in a row; a broken backup chain (no chain,
+  so incrementals are skipped) at once. Repeated at most daily, with a
+  "working again" message when that kind of backup next succeeds.
 
 ---
 
