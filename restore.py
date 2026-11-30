@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 
 from utils import restore_core
+from utils.backup_utils import prune_lock
 from utils.config import load_config, backup_exclude_names, ConfigError
 
 
@@ -279,6 +280,19 @@ def main():
         print(f"Error: backup directory not found: {backup_dir}", file=sys.stderr)
         sys.exit(1)
 
+    # Hold the bot's prune lock for the whole run, so it can't delete the
+    # chain this restore is reading. (Best run with the bot stopped anyway.)
+    with prune_lock(backup_dir) as got:
+        if not got:
+            print("The bot is pruning old backups in this folder right now -- "
+                  "retry in a minute.", file=sys.stderr)
+            sys.exit(1)
+        _restore(args, backup_dir, target_dir, manifest_path, exclude, copy_cmd,
+                 preserve, establish, server_name)
+
+
+def _restore(args, backup_dir, target_dir, manifest_path, exclude, copy_cmd,
+             preserve, establish, server_name):
     chains = restore_core.discover_chains(backup_dir, server_name)
     if not chains:
         print("No restorable backup chains found (need at least one full backup).")

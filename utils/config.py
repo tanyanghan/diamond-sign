@@ -85,6 +85,10 @@ class ServerConfig:
     # the backup zip path (e.g. "rsync -az {file} user@nas:/backups/"). Empty
     # disables the copy step.
     backup_copy_cmd: str = ""
+    # Retention: keep this many full backups (the most recently used valid
+    # ones, plus the current chain's base) and the incrementals built on them;
+    # older ones are pruned after the scheduled full. 0 keeps everything.
+    keep_full: int = 2
     # World-restore (/restore): take a fresh full backup of the CURRENT world
     # before wiping it (a recoverable pre-restore snapshot). Off by default
     # (faster, less disk); when off, /restore is a direct stop -> wipe -> extract.
@@ -145,6 +149,9 @@ class BotConfig:
 class AppConfig:
     """The whole config: every bot (each with its servers)."""
     bots: list = field(default_factory=list)      # list[BotConfig]
+    # Optional fixed low-disk warning threshold (GB free) for every disk the
+    # servers use. None: derived from the size of the servers' full backups.
+    low_disk_warn_gb: float | None = None
 
     def all_servers(self) -> list:
         return [s for b in self.bots for s in b.servers]
@@ -222,6 +229,7 @@ def _server_from_dict(d: dict) -> ServerConfig:
         backup_hour=int(backup.get("hour") or 4),
         backup_schedule=(backup.get("schedule") or "daily").lower(),
         backup_copy_cmd=(backup.get("copy_cmd") or "").strip(),
+        keep_full=int(2 if backup.get("keep_full") is None else backup["keep_full"]),
         pre_restore_backup=bool(backup.get("pre_restore_backup", False)),
         restore_warning_seconds=int(backup.get("restore_warning_seconds") or 15),
         updates_enabled=bool(updates.get("enabled", True)),
@@ -248,7 +256,9 @@ def _bot_from_dict(d: dict) -> BotConfig:
 
 
 def _app_from_dict(doc: dict) -> AppConfig:
-    return AppConfig(bots=[_bot_from_dict(b) for b in (doc.get("bots") or [])])
+    warn = doc.get("low_disk_warn_gb")
+    return AppConfig(bots=[_bot_from_dict(b) for b in (doc.get("bots") or [])],
+                     low_disk_warn_gb=None if warn is None else float(warn))
 
 
 # Track which server had no explicit minecraft_dir so validation can flag it
@@ -263,6 +273,8 @@ def validate_config(app: AppConfig) -> list:
     if not app.bots:
         problems.append('no bots configured (need at least one entry under "bots")')
 
+    if app.low_disk_warn_gb is not None and app.low_disk_warn_gb < 0:
+        problems.append("low_disk_warn_gb must be 0 or more")
     seen_bots = set()
     seen_keys = {}
     # (rcon_host, rcon_port) -> server name. Both default, so two Java servers
@@ -335,6 +347,9 @@ def validate_config(app: AppConfig) -> list:
                         "server.properties.")
                 else:
                     seen_rcon[endpoint] = s.name
+            if s.keep_full < 0:
+                problems.append(f"{slabel}: backup.keep_full must be 0 (keep "
+                                f"everything) or more (got {s.keep_full})")
             if not s.name:
                 problems.append(f"{slabel}: could not determine a server name; "
                                 "set \"name\"")

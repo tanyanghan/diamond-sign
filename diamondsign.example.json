@@ -22,6 +22,7 @@
             "dir": "~/backup/survival",
             "schedule": "daily",
             "hour": 4,
+            "keep_full": 2,
             "pre_restore_backup": false,
             "restore_warning_seconds": 15,
             "incremental": { "enabled": true, "interval_minutes": 15 }

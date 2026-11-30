@@ -51,8 +51,11 @@ import re
 import secrets
 import shutil
 import subprocess
+import threading
 import time
 import zipfile
+from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -331,12 +334,14 @@ def wait_for_settle(root_dir: Path, backup_dir: Path | None = None,
     return manifest
 
 
-def run_copy_command(file_path: Path, cmd_template: str, log_fn=None) -> None:
+def run_copy_command(file_path: Path, cmd_template: str, log_fn=None) -> bool | None:
     """Run a copy command to upload a backup file to off-server storage.
 
     ``cmd_template`` is the per-server ``backup.copy_cmd`` from the config; the
     placeholder {file} in it is replaced with the full path to the backup zip.
-    Does nothing if ``cmd_template`` is empty.
+    Returns None (and does nothing) if ``cmd_template`` is empty, else whether
+    the copy succeeded -- so a broken off-server copy can be reported, which
+    matters once local retention deletes old backups.
 
     Args:
         file_path:    Path to the backup zip file to copy.
@@ -345,7 +350,7 @@ def run_copy_command(file_path: Path, cmd_template: str, log_fn=None) -> None:
                       If None, messages are silently discarded.
     """
     if not cmd_template:
-        return
+        return None
 
     def log(msg):
         if log_fn:
@@ -365,13 +370,14 @@ def run_copy_command(file_path: Path, cmd_template: str, log_fn=None) -> None:
         if result.returncode == 0:
             log(f"Copy command completed successfully "
                 f"({out_bytes} byte(s) of output captured)")
-        else:
-            log(f"Copy command failed (rc={result.returncode}): "
-                f"{result.stderr.strip()}")
+            return True
+        log(f"Copy command failed (rc={result.returncode}): "
+            f"{result.stderr.strip()}")
     except subprocess.TimeoutExpired:
         log("Copy command timed out after 10 minutes")
     except Exception as e:
         log(f"Copy command error: {e}")
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -379,17 +385,57 @@ def run_copy_command(file_path: Path, cmd_template: str, log_fn=None) -> None:
 # ---------------------------------------------------------------------------
 # A bot process killed mid-write (OOM, reboot) used to leave a truncated file
 # under its final .zip name, silently poisoning the chain until a restore hit
-# it — after the world was already wiped. Backups are therefore built at
-# <name>.zip.tmp and only renamed into place after a full verification pass.
-# .zip.tmp files are invisible to chain discovery (it requires the .zip
-# suffix), so a crash leaves harmless debris instead of a bad backup.
+# it — after the world was already wiped. Backups are therefore built at a
+# temp name and only published under their final name after a full
+# verification pass. Temp names don't end in .zip, so chain discovery never
+# sees them: a crash leaves harmless debris instead of a bad backup.
 
-TMP_SUFFIX = ".tmp"  # appended to the final .zip name during creation
+TMP_SUFFIX = ".tmp"
+# <final>.zip.<pid>.<random>.tmp -- unique per writer, and the PID lets
+# clean_stale_tmp tell a live writer's file from crash debris. Older bots used
+# <final>.zip.tmp (still swept, by age).
+_RE_TMP = re.compile(r'^(?P<final>.+\.zip)\.(?P<pid>\d+)\.[0-9a-f]+\.tmp$')
+_RE_LEGACY_TMP = re.compile(r'^(?P<final>.+\.zip)\.tmp$')
+# Crash debris is only removed once nothing can still be writing it.
+_LEGACY_TMP_IDLE = 60 * 60          # legacy temp zips and sidecar scratch dirs
+_TMP_MAX_AGE = 24 * 60 * 60         # a PID-named temp whose PID was reused
 
 
 def backup_tmp_path(final_path: Path) -> Path:
-    """The in-progress path a backup zip is built at before finalize."""
-    return final_path.with_name(final_path.name + TMP_SUFFIX)
+    """A unique in-progress path to build a backup zip at before finalize."""
+    return final_path.with_name(
+        f"{final_path.name}.{os.getpid()}.{secrets.token_hex(4)}{TMP_SUFFIX}")
+
+
+def _next_second_name(name: str) -> str:
+    """``<x>_YYYYMMDD_HHMMSS.zip`` one second later (a free name after a
+    same-second clash)."""
+    m = re.match(r'^(.*_)(\d{8}_\d{6})(\.zip)$', name)
+    if not m:
+        raise ValueError(f"not a timestamped backup name: {name}")
+    ts = datetime.strptime(m.group(2), "%Y%m%d_%H%M%S") + timedelta(seconds=1)
+    return f"{m.group(1)}{ts.strftime('%Y%m%d_%H%M%S')}{m.group(3)}"
+
+
+def _publish_no_overwrite(tmp_path: Path, final_path: Path) -> None:
+    """Move ``tmp_path`` to ``final_path`` only if no file has that name.
+    Raises FileExistsError otherwise -- never replaces an existing backup."""
+    try:
+        os.link(tmp_path, final_path)  # atomic; fails if final_path exists
+    except FileExistsError:
+        raise
+    except OSError:
+        # No hard links on this filesystem: reserve the name atomically, then
+        # replace our own reservation (never an exists-check race).
+        fd = os.open(final_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        os.close(fd)
+        try:
+            os.replace(tmp_path, final_path)
+        except OSError:
+            final_path.unlink(missing_ok=True)
+            raise
+        return
+    tmp_path.unlink(missing_ok=True)
 
 
 def validate_backup_zip(path: Path) -> str | None:
@@ -411,12 +457,20 @@ def validate_backup_zip(path: Path) -> str | None:
     return None
 
 
-def finalize_backup_zip(tmp_path: Path, final_path: Path, log_fn=None) -> None:
-    """Verify a just-written backup zip and atomically move it into place.
+_PUBLISH_ATTEMPTS = 5
+
+
+def finalize_backup_zip(tmp_path: Path, final_path: Path, log_fn=None) -> Path:
+    """Verify a just-written backup zip and publish it; return its final path.
 
     Every backup writer funnels through here, so a zip either passes a full
     CRC pass and appears under its final name, or the backup fails loudly now
     — never a bad zip discovered days later by a restore.
+
+    Names have one-second resolution, so another backup may already hold the
+    name: it is never overwritten (retention may be protecting it, and
+    incrementals point at it by name). The next second's name is used instead,
+    so callers MUST use the returned path, not the one they asked for.
     """
     problem = validate_backup_zip(tmp_path)
     if problem is not None:
@@ -426,30 +480,151 @@ def finalize_backup_zip(tmp_path: Path, final_path: Path, log_fn=None) -> None:
             pass
         raise RuntimeError(
             f"backup verification failed for {final_path.name}: {problem}")
-    os.replace(tmp_path, final_path)
+    for _ in range(_PUBLISH_ATTEMPTS):
+        try:
+            _publish_no_overwrite(tmp_path, final_path)
+            break
+        except FileExistsError:
+            final_path = final_path.with_name(_next_second_name(final_path.name))
+    else:
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(f"no free backup name after {_PUBLISH_ATTEMPTS} "
+                           f"tries (last: {final_path.name})")
     if log_fn:
         log_fn(f"Verified {final_path.name} (CRC pass)")
+    return final_path
 
 
-def clean_stale_tmp(backup_dir: Path, log_fn=None) -> None:
-    """Remove crash debris from the backup dir: leftover *.zip.tmp files and
-    orphaned mcn_sidecar_* temp-db dirs (the sidecar build stages its db copy
-    here — real disk, not the tmpfs system tmp).
+def _backup_owner(zip_name: str) -> str | None:
+    """The server-name prefix a backup zip name belongs to, by the same exact
+    rule chain discovery uses (incremental pattern first)."""
+    m = RE_INCR.match(zip_name) or RE_FULL.match(zip_name)
+    return m.group(1) if m else None
 
-    Called at the start of each backup; the caller holds the per-server
-    backup lock, so no live writer's tmp file can be swept here.
+
+def _pid_running(pid: int) -> bool:
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        # os.kill(pid, 0) means CTRL_C_EVENT on Windows -- never send it.
+        # Treat as running; the max-age rule still removes real debris.
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def clean_stale_tmp(backup_dir: Path, prefix: str | None = None,
+                    log_fn=None, now: float | None = None) -> None:
+    """Remove crash debris from the backup dir: temp zips left by a killed
+    writer, and orphaned mcn_sidecar_* temp-db dirs (the sidecar build stages
+    its db copy here — real disk, not the tmpfs system tmp).
+
+    Several servers may share one backup dir, each under its own lock, so
+    nothing a live writer may still be using is touched:
+    - ``<final>.zip.<pid>.<rand>.tmp`` of this server (exact name parse) --
+      only if that PID is gone, or the file is over a day old;
+    - legacy ``<final>.zip.tmp`` of this server and any ``mcn_sidecar_*`` dir
+      -- only when idle for over an hour.
+    ``prefix`` None (no server context) skips the temp zips.
     """
     if not backup_dir.exists():
         return
-    for f in backup_dir.glob(f"*.zip{TMP_SUFFIX}"):
+    now = time.time() if now is None else now
+
+    def remove_file(f, why):
         try:
             f.unlink()
             if log_fn:
-                log_fn(f"Removed stale partial backup {f.name}")
+                log_fn(f"Removed stale partial backup {f.name} ({why})")
         except OSError:
             pass
+
+    for f in backup_dir.glob(f"*{TMP_SUFFIX}"):
+        try:
+            age = now - f.stat().st_mtime
+        except OSError:
+            continue
+        m = _RE_TMP.match(f.name)
+        if m:
+            if prefix is None or _backup_owner(m.group("final")) != prefix:
+                continue
+            if not _pid_running(int(m.group("pid"))):
+                remove_file(f, "writer gone")
+            elif age > _TMP_MAX_AGE:
+                remove_file(f, "over a day old")
+            continue
+        m = _RE_LEGACY_TMP.match(f.name)
+        if m and prefix is not None and _backup_owner(m.group("final")) == prefix \
+                and age > _LEGACY_TMP_IDLE:
+            remove_file(f, "idle over an hour")
     for d in backup_dir.glob("mcn_sidecar_*"):
-        if d.is_dir():
+        try:
+            idle = now - d.stat().st_mtime
+        except OSError:
+            continue
+        if d.is_dir() and idle > _LEGACY_TMP_IDLE:
             shutil.rmtree(d, ignore_errors=True)
             if log_fn:
                 log_fn(f"Removed stale sidecar temp dir {d.name}")
+
+
+def atomic_write_json(path: Path, data) -> None:
+    """Write ``data`` as JSON to ``path`` atomically: a failed write (a full
+    disk) leaves the previous file intact instead of a truncated one."""
+    import json
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+# One pruner at a time: a process-wide lock in front of a file lock in the
+# backup dir, which restore.py also takes -- so a CLI restore never reads a
+# chain while the bot deletes it. (flock is per open file description, so the
+# process lock is what keeps two of the bot's own servers from skipping each
+# other; without fcntl -- Windows -- only the process lock applies.)
+_PRUNE_PROCESS_LOCK = threading.Lock()
+PRUNE_LOCK_NAME = ".diamondsign.lock"
+
+
+@contextmanager
+def prune_lock(backup_dir: Path, blocking: bool = False):
+    """Yield True while holding the prune lock for ``backup_dir``, or False
+    (holding nothing) if it is busy and ``blocking`` is False."""
+    if not _PRUNE_PROCESS_LOCK.acquire(blocking=blocking):
+        yield False
+        return
+    fd = None
+    try:
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        if fcntl is not None:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            fd = os.open(backup_dir / PRUNE_LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            except BlockingIOError:
+                os.close(fd)
+                fd = None
+                yield False
+                return
+        yield True
+    finally:
+        if fd is not None:
+            os.close(fd)  # releases the flock
+        _PRUNE_PROCESS_LOCK.release()

@@ -22,7 +22,7 @@ from core.presence import reconcile_online, recover_online_identities
 from core.notifications import make_notify_callback
 from core.logwatch import LogWatcher
 from core.server import Server
-from core import updates
+from core import retention, updates
 from core.commands import register_commands, make_unclaimed_handler
 
 # ---------------------------------------------------------------------------
@@ -416,7 +416,17 @@ def _validate_chain(server) -> None:
                        "match marker %s. Incremental backups will be skipped "
                        "until a full backup is run.",
                        server.config.name, chain_id, marker or "(missing)")
-        server.save_manifest({}, chain_id="", base_full="")
+        try:
+            server.save_manifest({}, chain_id="", base_full="")
+        except Exception as e:
+            # A full disk can't take even the atomic write. Don't fail the
+            # bring-up over it: the admin learns why, and the next full
+            # backup re-bases the chain.
+            logger.exception("[%s] Could not clear the stale backup chain",
+                             server.config.name)
+            server.alert(f"\u26a0\ufe0f {server.config.name}: couldn't clear a "
+                         f"stale backup chain ({e}). Run /backup once there is "
+                         "disk space.")
 
 
 # Serialize scheduled full backups across every server in the process: when
@@ -639,26 +649,15 @@ def _start_scheduled_backup(server, bot) -> None:
                 _scheduled_backup_lock.acquire()
             try:
                 # Same exclusivity as /backup and the incremental cycle: never
-                # overlap another backup's save-hold on this server.
-                if not server.backup_lock.acquire(blocking=False):
-                    logger.warning("[%s] Scheduled backup skipped: another backup "
-                                   "is in progress", server.config.name)
-                    continue
-
-                logger.info("[%s] Scheduled %s backup starting",
-                            server.config.name, schedule)
-
+                # overlap another backup's save-hold on this server. Waits (up
+                # to 30 min) for an incremental running at the backup hour
+                # rather than skipping a whole week; prunes old backups after.
                 def status_cb(msg):
                     bot.alert_admins(f"[Backup {server.config.name}] {msg}")
 
-                try:
-                    path = server.run_backup(status_cb=status_cb)
-                    status_cb(f"Complete: {Path(path).name}")
-                except Exception as e:
-                    logger.exception("[%s] Scheduled backup failed", server.config.name)
-                    status_cb(f"Failed: {e}")
-                finally:
-                    server.backup_lock.release()
+                retention.run_scheduled_full(server, status_cb)
+            except Exception:
+                logger.exception("[%s] Scheduled backup failed", server.config.name)
             finally:
                 _scheduled_backup_lock.release()
 
@@ -817,6 +816,12 @@ def main():
     # configured bot gets a normalized namespace regardless of --only.
     auth_doc = load_auth(AUTH_PATH, APP_CONFIG.bots)
 
+    # Disks and backup-name clashes, from EVERY configured server (another
+    # process may run the other bots on the same disk) -- before any server
+    # comes up, so the start-up prune already knows both.
+    disk_plan = retention.DiskPlan(APP_CONFIG.all_servers(),
+                                   warn_gb=APP_CONFIG.low_disk_warn_gb)
+
     bots = []
     for bcfg in bots_cfg:
         servers = [Server(scfg) for scfg in bcfg.servers]
@@ -825,6 +830,14 @@ def main():
         bot.auth = auth_doc[bcfg.name]
         # Adapters first so a server backend failure can still alert the admins.
         bot.adapters = make_adapters(bcfg)
+        for server in bot.servers:
+            server.alert = bot.alert_admins
+            retention.apply_name_clash(server, disk_plan, bot.alert_admins)
+            # Read the chain's base now: _validate_chain (bring-up) may clear
+            # the manifest. The prune runs in the background, only if the disk
+            # is low, and whether or not the server itself comes up.
+            retention.start_startup_prune(
+                server, disk_plan, retention.read_base_for_startup(server))
         # Bring up each server; drop any whose backend won't start.
         for server in list(bot.servers):
             if not _bring_up_server(server, bot):
@@ -846,6 +859,7 @@ def main():
     # Now that every server is up, wire each bot's router + start its adapters.
     for bot in bots:
         _bring_up_bot(bot)
+    retention.start_disk_monitor(disk_plan, bots)
 
     logger.info("Diamond Sign running: %d bot(s), %d server(s)",
                 len(bots), sum(len(b.servers) for b in bots))
