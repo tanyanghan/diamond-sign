@@ -96,14 +96,27 @@ def existing_ancestor(path: Path) -> Path:
     return p
 
 
-def full_backup_room(backup_dir: Path, prefix: str) -> tuple:
-    """(free, need) for writing one more full backup: 1.1 x the newest full
-    plus 1 GB. need is None when there is no full yet (nothing to go by)."""
-    newest = newest_full_bytes(backup_dir, prefix)
-    free = shutil.disk_usage(existing_ancestor(backup_dir)).free
-    if newest is None:
-        return free, None
-    return free, int(RECOVER_FACTOR * newest) + GB
+def full_backup_room(cfg, world_bytes=None) -> tuple:
+    """(free, need, basis) for writing one more full backup of ``cfg``.
+
+    need = 1.1 x the newest full + 1 GB. With no full yet, the server
+    folder's size (uncompressed, so it errs on the safe side) + 1 GB; basis
+    says which ("full" / "folder") for messages."""
+    free = shutil.disk_usage(existing_ancestor(cfg.backup_dir)).free
+    newest = newest_full_bytes(cfg.backup_dir, cfg.minecraft_dir.name)
+    if newest is not None:
+        return free, int(RECOVER_FACTOR * newest) + GB, "full"
+    world = (world_bytes or _world_bytes)(cfg)
+    return free, world + GB, "folder"
+
+
+def not_enough_room_message(cfg, free, need, basis) -> str:
+    based = ("the last full backup" if basis == "full"
+             else "the server folder's size (no full backup yet)")
+    return (f"not enough disk for a full backup of {cfg.name}: "
+            f"{format_size(free)} free on {existing_ancestor(cfg.backup_dir)}, "
+            f"~{format_size(need)} needed (estimated from {based}). Free some "
+            "space, or lower backup.keep_full so more old backups are pruned.")
 
 
 # ---------------------------------------------------------------------------
@@ -498,21 +511,20 @@ def run_scheduled_full(server, progress, *, lock_wait=SCHEDULED_LOCK_WAIT):
                       f"another backup was still running after {lock_wait // 60} min")
         return None
     try:
-        free, need = full_backup_room(cfg.backup_dir, cfg.minecraft_dir.name)
-        if need is not None and free < need:
+        free, need, basis = full_backup_room(cfg)
+        if free < need:
+            # Unlike the other fulls, the scheduled one may make room first:
+            # it prunes afterwards anyway.
             pruned = server.prune_backups()
             if pruned.get("deleted"):
                 progress(_pruned_message(server, pruned))
-            free, need = full_backup_room(cfg.backup_dir, cfg.minecraft_dir.name)
+            free, need, basis = full_backup_room(cfg)
             if free < need:
                 server.log.warning("Scheduled backup skipped: %s free, ~%s needed",
                                    format_size(free), format_size(need))
-                server.report(
-                    "full", False,
-                    f"not enough disk for a full backup: {format_size(free)} "
-                    f"free, ~{format_size(need)} needed. Free some space, or set "
-                    "backup.keep_full to 1 and restart the bot (it prunes on "
-                    "start-up when the disk is low).")
+                server.report("full", False, "the scheduled full backup was "
+                              "skipped: " + not_enough_room_message(
+                                  cfg, free, need, basis))
                 return None
         try:
             base_before = server.read_manifest_base()

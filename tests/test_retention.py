@@ -670,7 +670,7 @@ def test_scheduled_full():
         weeks = four_weeks(srv.config.backup_dir)
         progress = []
         real_room = retention.full_backup_room
-        retention.full_backup_room = lambda d, p: (GB, 5 * GB)
+        retention.full_backup_room = lambda cfg, world_bytes=None: (GB, 5 * GB, "full")
         try:
             check(retention.run_scheduled_full(srv, progress.append) is None,
                   "not enough disk: skipped")
@@ -1080,6 +1080,42 @@ def test_prune_setting_alert():
         retention.check_disks(ok, [bot], retention.DiskWatch(), now=0,
                               prune=lambda s: None)
         check(sent == [], "2x: no alert")
+
+
+def test_full_backup_room_check():
+    print("every full backup checks for room first")
+    with tempfile.TemporaryDirectory() as t:
+        srv, alerts = make_server(Path(t))
+        mc = srv.config.minecraft_dir
+        (mc / "world").mkdir()
+        (mc / "world" / "r.mca").write_bytes(b"x" * 300_000)
+        free, need, basis = retention.full_backup_room(srv.config)
+        check(basis == "folder" and need >= GB + 300_000,
+              f"no full yet: estimated from the server folder ({need - GB} bytes + 1 GB)")
+        make_zip(srv.config.backup_dir / "mc_20261101_040000.zip",
+                 {"a": "y" * 100_000})
+        free, need, basis = retention.full_backup_room(srv.config)
+        check(basis == "full" and GB < need < GB + 200_000,
+              "with a full: 1.1 x its size + 1 GB")
+
+        srv.backend = types.SimpleNamespace(
+            is_available=lambda: True,
+            begin_save=lambda l: check(False, "world not frozen when refused"))
+        real = retention.full_backup_room
+        retention.full_backup_room = lambda cfg, world_bytes=None: (
+            GB, 5 * GB, "folder")
+        try:
+            try:
+                srv.run_backup()
+                check(False, "refused")
+            except RuntimeError as e:
+                check("not enough disk for a full backup" in str(e)
+                      and "server folder" in str(e), f"refused: {e}")
+        finally:
+            retention.full_backup_room = real
+        check(alerts and "not enough disk" in alerts[-1], "and reported to the admin")
+        check(names(srv.config.backup_dir) == ["mc_20261101_040000.zip"],
+              "nothing written")
 
 
 def test_validate_chain_full_disk():

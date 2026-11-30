@@ -695,9 +695,13 @@ with a weekly schedule, about two days with a daily one.
   a chain's full can't be determined, or fewer than `keep_full` good fulls
   exist; other servers' backups; off-server copies (`copy_cmd` targets).
 - **Disk space needed:** room for `keep_full + 1` fulls — the new one is written
-  before the old ones are deleted. If a scheduled full won't fit (less than
-  1.1 × the last full + 1 GB free) it is skipped, old backups are pruned, and
-  the admin is told; `keep_full: 1` plus a bot restart frees the most.
+  before the old ones are deleted. Every full backup (`/backup`, scheduled,
+  before a restore or update, after an update) first checks there is room:
+  1.1 × the last full + 1 GB, or before the first full, the server folder's
+  size + 1 GB. If not, it is refused before the world is frozen or anything
+  written (a restore or update then doesn't go ahead) and the admin is told.
+  A scheduled full prunes surplus old backups first and only then gives up;
+  a lower `keep_full` frees the most.
 - Two servers whose backups would have the same names in the same `backup.dir`
   (same `minecraft_dir` folder name) can't be told apart, so retention is off
   for both and the admin is told — give one its own `backup.dir`.

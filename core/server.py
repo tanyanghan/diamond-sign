@@ -619,12 +619,31 @@ class Server:
                 raise RuntimeError(f"can't reach {self.config.name}'s console "
                                    "(server not running, or its RCON / tmux "
                                    "session isn't set up)")
+            self._check_full_backup_room(status_cb)
             path = self._run_backup(status_cb, offline)
         except Exception as e:
             self.report("full", False, str(e))
             raise
         self.report("full", True)
         return path
+
+    def _check_full_backup_room(self, status_cb) -> None:
+        """Refuse a full backup that can't fit, BEFORE the world is frozen or
+        anything written: filling the disk would make the backup fail anyway,
+        and meanwhile the Minecraft server (same disk) couldn't save either.
+        Every full goes through here -- /backup, scheduled, pre-restore,
+        pre-/post-update -- and their callers already treat a failure as
+        "don't go on" (no restore, no update)."""
+        from core import retention
+        try:
+            free, need, basis = retention.full_backup_room(self.config)
+        except OSError as e:
+            self.log.warning("Backup: couldn't measure free disk space (%s); "
+                             "going ahead", e)
+            return
+        if free < need:
+            raise RuntimeError(retention.not_enough_room_message(
+                self.config, free, need, basis))
 
     def _run_backup(self, status_cb, offline):
         backup_dir = self.config.backup_dir
