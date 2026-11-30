@@ -31,6 +31,7 @@ from utils.backup_utils import (
     run_copy_command, trim_memory,
     wait_for_settle,
 )
+from backends.base import free_space_problem
 from utils.config import backup_exclude_names, EDITION_BEDROCK
 from utils.mc_versions import describe_version
 from utils import restore_core
@@ -903,6 +904,21 @@ class Server:
 
             if not self.backend.is_available():
                 self.log.warning("Incremental backup skipped: server backend not available")
+                return None
+
+            # Room for it? The changed files' full (uncompressed) sizes are an
+            # upper bound on the zip. Checked before the world is frozen.
+            est = 0
+            for rel in changed:
+                try:
+                    est += (mc_dir / rel).stat().st_size
+                except OSError:
+                    pass
+            problem = free_space_problem([backup_dir], int(1.1 * est))
+            if problem:
+                self.log.warning("Incremental backup skipped: %s", problem)
+                self.report("incremental", False, f"skipped: {problem} "
+                            f"(~{est / 1024 ** 2:.0f} MB of changes to back up)")
                 return None
 
             backup_dir.mkdir(parents=True, exist_ok=True)

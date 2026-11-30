@@ -46,6 +46,32 @@ CAP_PLAYER_RESTORE = "player_restore"
 CAP_STATS = "stats"  # backend can answer /stats and /playtime
 
 
+# Free space a small write (an incremental's margin, a /restore_player) must
+# leave: refusing up front beats freezing the world -- or, on Bedrock,
+# stopping the server -- only to fail on a full disk.
+SMALL_WRITE_MARGIN = 100 * 1024 * 1024
+
+
+def free_space_problem(paths, need_bytes: int = 0) -> str | None:
+    """None if every path's disk has ``need_bytes`` + SMALL_WRITE_MARGIN free,
+    else a message naming the short one. A path that can't be measured is
+    skipped (never blocks on a failed statvfs)."""
+    import shutil
+    want = need_bytes + SMALL_WRITE_MARGIN
+    for path in paths:
+        p = Path(path).absolute()
+        while not p.exists() and p.parent != p:
+            p = p.parent
+        try:
+            free = shutil.disk_usage(p).free
+        except OSError:
+            continue
+        if free < want:
+            return (f"not enough disk space: {free / 1024 ** 2:.0f} MB free on "
+                    f"{p}, at least {want / 1024 ** 2:.0f} MB needed")
+    return None
+
+
 class BackendUnavailable(Exception):
     """Raised when a backend cannot operate at all (e.g. Bedrock with no
     tmux/screen session hosting the server). ``main()`` catches this and exits

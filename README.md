@@ -702,6 +702,10 @@ with a weekly schedule, about two days with a daily one.
   written (a restore or update then doesn't go ahead) and the admin is told.
   A scheduled full prunes surplus old backups first and only then gives up;
   a lower `keep_full` frees the most.
+  Incremental backups check for the changed files' size + 100 MB, and
+  `/restore_player` for 100 MB on the world's and the backups' disk — both
+  before the world is frozen (or, on Bedrock, the server stopped) — and are
+  skipped or refused otherwise.
 - Two servers whose backups would have the same names in the same `backup.dir`
   (same `minecraft_dir` folder name) can't be told apart, so retention is off
   for both and the admin is told — give one its own `backup.dir`.

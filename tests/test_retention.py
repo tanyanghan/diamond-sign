@@ -1118,6 +1118,117 @@ def test_full_backup_room_check():
               "nothing written")
 
 
+def test_small_write_checks():
+    print("incremental and /restore_player check for room first")
+    import shutil as _shutil
+    import backends.base as bbase
+    real_usage = _shutil.disk_usage
+    tiny = types.SimpleNamespace(total=GB, used=GB, free=10 * 1024 * 1024)
+
+    with tempfile.TemporaryDirectory() as t:
+        check(bbase.free_space_problem([Path(t)]) is None, "plenty of room -> None")
+        _shutil.disk_usage = lambda p: tiny
+        try:
+            msg = bbase.free_space_problem([Path(t) / "missing" / "dir"])
+        finally:
+            _shutil.disk_usage = real_usage
+        check(msg and "10 MB free" in msg, f"short disk named ({msg})")
+
+    # Incremental: refused before the world is frozen.
+    with tempfile.TemporaryDirectory() as t:
+        srv, _ = make_server(Path(t))
+        base = make_zip(srv.config.backup_dir / "mc_20261101_040000.zip")
+        srv.save_manifest({}, chain_id="c1", base_full=base.name)
+        srv.write_chain_marker("c1")
+        (srv.config.minecraft_dir / "level.dat").write_text("changed")
+        seen = []
+        srv.report = lambda cap, ok, detail="", now=None: seen.append((cap, ok, detail))
+        srv.backend = types.SimpleNamespace(
+            is_available=lambda: True,
+            begin_save=lambda l: check(False, "world frozen despite no room"))
+        _shutil.disk_usage = lambda p: tiny
+        try:
+            out = srv.run_incremental_backup()
+        finally:
+            _shutil.disk_usage = real_usage
+        fails = [x for x in seen if x[0] == "incremental"]
+        check(out is None and fails and not fails[0][1]
+              and "not enough disk space" in fails[0][2],
+              f"incremental skipped + reported ({fails})")
+
+    # Java /restore_player: refused before save-off; a failed write leaves no .tmp.
+    import backends.java as bjava
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t)
+        pdir = root / "world" / "playerdata"
+        pdir.mkdir(parents=True)
+        (pdir / "u1.dat").write_bytes(b"old")
+        msgs = []
+        fake = types.SimpleNamespace(
+            config=types.SimpleNamespace(name="mc", minecraft_dir=root,
+                                         backup_dir=root / "b", edition="java",
+                                         console_log=None),
+            is_player_online=lambda u: False,
+            begin_save=lambda log: msgs.append("save-off"),
+            end_save=lambda log: msgs.append("save-on"),
+            _live_playerdata_dir=lambda: pdir)
+        version = {"kind": "file", "path": pdir / "u1.dat", "source": "x",
+                   "timestamp": "t"}
+        _shutil.disk_usage = lambda p: tiny
+        try:
+            bjava.JavaBackend.restore_player(fake, "Steve", "u1", version,
+                                             status_cb=msgs.append)
+        finally:
+            _shutil.disk_usage = real_usage
+        check("save-off" not in msgs and any("Restore refused" in m for m in msgs),
+              f"Java: refused before save-off ({msgs})")
+
+        msgs.clear()
+        real_settle = bjava.wait_for_settle
+        bjava.wait_for_settle = lambda *a, **k: {}
+        real_write = Path.write_bytes
+
+        def full_disk(self, data):
+            if self.name.endswith(".tmp"):
+                real_write(self, data[:1])
+                raise OSError(28, "No space left on device")
+            return real_write(self, data)
+        Path.write_bytes = full_disk
+        try:
+            bjava.JavaBackend.restore_player(fake, "Steve", "u1", version,
+                                             status_cb=msgs.append)
+        finally:
+            Path.write_bytes = real_write
+            bjava.wait_for_settle = real_settle
+        check(not (pdir / "u1.dat.tmp").exists() and (pdir / "u1.dat").read_bytes() == b"old"
+              and "save-on" in msgs,
+              f"Java: failed write leaves the .dat and no .tmp ({sorted(p.name for p in pdir.iterdir())})")
+
+    # Bedrock /restore_player: refused before the server is stopped.
+    import backends.bedrock as bbed
+    from utils import bedrock_player
+    msgs = []
+    fake = types.SimpleNamespace(
+        config=types.SimpleNamespace(name="bed", minecraft_dir=Path("."),
+                                     backup_dir=Path("."), mux_start_cmd=""),
+        probe_stopped=lambda timeout=10: check(False, "server probed/stopped") or False,
+        stop_server=lambda s: check(False, "server stopped despite no room"))
+    real_read, real_resolve = bedrock_player.read_sidecar, bedrock_player.resolve_from_sidecar
+    bedrock_player.read_sidecar = lambda p: {}
+    bedrock_player.resolve_from_sidecar = lambda sc, ident: ("key", b"v" * 1000)
+    _shutil.disk_usage = lambda p: tiny
+    try:
+        bbed.BedrockBackend.restore_player(
+            fake, "Alex", "x1", {"idents": ["i"], "path": Path("z.zip"),
+                                 "timestamp": "t"}, status_cb=msgs.append)
+    finally:
+        _shutil.disk_usage = real_usage
+        bedrock_player.read_sidecar, bedrock_player.resolve_from_sidecar = \
+            real_read, real_resolve
+    check(any("was not stopped" in m for m in msgs),
+          f"Bedrock: refused before stopping the server ({msgs})")
+
+
 def test_validate_chain_full_disk():
     print("_validate_chain on a full disk")
     import importlib
