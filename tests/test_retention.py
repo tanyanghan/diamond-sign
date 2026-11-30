@@ -509,9 +509,10 @@ def test_name_clash():
 GB = retention.GB
 
 
-def fake_plan(cfgs, free, sizes, warn_gb=None):
+def fake_plan(cfgs, free, sizes, warn_gb=None, prune_gb=None):
     """DiskPlan over real dirs, with sizes and free space faked."""
-    plan = retention.DiskPlan(cfgs, warn_gb=warn_gb, world_bytes=lambda c: 0)
+    plan = retention.DiskPlan(cfgs, warn_gb=warn_gb, prune_gb=prune_gb,
+                              world_bytes=lambda c: 0)
     plan.free = lambda dev: free[0]
     plan._server_bytes = lambda cfg: sizes[cfg.name]
     return plan
@@ -536,8 +537,16 @@ def test_disk_plan():
         need = small.need(small.backup_dev["A"])
         check(need == int(1.1 * int(0.2 * GB)) + GB,
               f"small fulls: room for one more + 1 GB ({need / GB:.2f} GB)")
-        fixed = fake_plan([a.config], free, {"A": GB}, warn_gb=20)
-        check(fixed.need(fixed.backup_dev["A"]) == 20 * GB, "override wins")
+        dev_a = small.backup_dev["A"]
+        fixed = fake_plan([a.config], free, {"A": GB}, warn_gb=20, prune_gb=5)
+        check(fixed.warn_need(dev_a) == 20 * GB and fixed.prune_need(dev_a) == 5 * GB,
+              "overrides win for both levels")
+        two = fake_plan([a.config, b.config], free, {"A": 3 * GB, "B": 1 * GB})
+        check(two.warn_need(dev) == 16 * GB and two.prune_need(dev) == 8 * GB,
+              "automatic: warn = room for 4 fulls, prune = room for 2")
+        low_warn = fake_plan([a.config], free, {"A": 3 * GB}, warn_gb=1)
+        check(low_warn.warn_need(dev_a) == low_warn.prune_need(dev_a),
+              "warn level never below the prune level")
 
         # Real sizes: the newest full counts, re-read each time.
         real = retention.DiskPlan([a.config], world_bytes=lambda c: 5)
@@ -564,13 +573,39 @@ def test_check_disks_one_alert_per_bot():
         root = Path(t)
         a, _ = make_server(root, name="A")
         b, _ = make_server(root, name="B")
-        plan = fake_plan([a.config, b.config], [GB], {"A": GB, "B": GB})
-        sent = []
+        # 6 GB free: below the warn level (8), above the prune level (4).
+        free = [6 * GB]
+        plan = fake_plan([a.config, b.config], free, {"A": GB, "B": GB})
+        sent, pruned = [], []
         bot = types.SimpleNamespace(config=types.SimpleNamespace(name="bot"),
                                     servers=[a, b], alert_admins=sent.append)
-        retention.check_disks(plan, [bot], retention.DiskWatch(), now=0)
-        check(len(sent) == 1 and "Low disk" in sent[0] and "A, B" in sent[0],
-              f"one alert naming both ({sent})")
+        watch = retention.DiskWatch()
+        retention.check_disks(plan, [bot], watch, now=0, prune=pruned.append)
+        check(len(sent) == 1 and "Low disk" in sent[0] and "A, B" in sent[0]
+              and "pruned below 4.0 GB" in sent[0],
+              f"warn level: one alert naming both ({sent})")
+        check(pruned == [], "warn level: nothing pruned")
+
+        # Below the prune level: both servers pruned; the prune frees enough.
+        free[0] = 3 * GB
+
+        def prune(server):
+            pruned.append(server.config.name)
+            free[0] = 5 * GB
+        sent.clear()
+        retention.check_disks(plan, [bot], watch, now=3600, prune=prune)
+        check(pruned == ["A", "B"], f"prune level: both servers pruned ({pruned})")
+        check(not any("critically" in m for m in sent), "freed enough: no urgent alert")
+
+        # Below the prune level and pruning can't help: urgent alert, daily.
+        free[0] = GB
+        pruned.clear()
+        sent.clear()
+        retention.check_disks(plan, [bot], watch, now=7200, prune=pruned.append)
+        check(any("critically low" in m for m in sent), f"urgent alert ({sent})")
+        sent.clear()
+        retention.check_disks(plan, [bot], watch, now=9000, prune=pruned.append)
+        check(not any("critically" in m for m in sent), "urgent alert not repeated")
 
 
 def test_startup_prune():
@@ -970,6 +1005,39 @@ def test_round4_lock_release():
     with tempfile.TemporaryDirectory() as t:
         with prune_lock(Path(t)) as got:
             check(got is True, "the next prune can still take the lock")
+
+
+def test_disk_level_config():
+    print("disk level config")
+    from utils import config as c
+    app = c._app_from_dict({"bots": [], "low_disk_warn_gb": 5,
+                            "low_disk_prune_gb": 10})
+    check(any("below" in p and "low_disk_prune_gb" in p
+              for p in c.validate_config(app)),
+          "warn below prune is rejected")
+    app = c._app_from_dict({"bots": [], "low_disk_warn_gb": 20,
+                            "low_disk_prune_gb": 10})
+    check(not any("low_disk" in p for p in c.validate_config(app)),
+          "warn above prune is fine")
+    app = c._app_from_dict({"bots": []})
+    check(app.low_disk_warn_gb is None and app.low_disk_prune_gb is None,
+          "both default to automatic")
+
+
+def test_monitor_prune_end_to_end():
+    print("monitor prunes below the prune level")
+    with tempfile.TemporaryDirectory() as t:
+        srv, alerts = make_server(Path(t))
+        weeks = four_weeks(srv.config.backup_dir)
+        free = [GB]
+        plan = fake_plan([srv.config], free, {"mc": GB})
+        bot = types.SimpleNamespace(config=types.SimpleNamespace(name="bot"),
+                                    servers=[srv], alert_admins=alerts.append)
+        retention.check_disks(plan, [bot], retention.DiskWatch(), now=0)
+        left = [n for n in names(srv.config.backup_dir) if "_incr_" not in n]
+        check(left == sorted([weeks[2][0], weeks[3][0]]),
+              f"surplus fulls pruned by the monitor ({left})")
+        check(any("pruned" in a for a in alerts), f"admin told ({alerts})")
 
 
 def test_validate_chain_full_disk():

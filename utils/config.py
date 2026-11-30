@@ -149,9 +149,11 @@ class BotConfig:
 class AppConfig:
     """The whole config: every bot (each with its servers)."""
     bots: list = field(default_factory=list)      # list[BotConfig]
-    # Optional fixed low-disk warning threshold (GB free) for every disk the
-    # servers use. None: derived from the size of the servers' full backups.
+    # Optional fixed low-disk thresholds (GB free) for every disk the servers
+    # use. None: derived from the size of the servers' full backups -- warn
+    # below room for 4 full backups, prune surplus backups below room for 2.
     low_disk_warn_gb: float | None = None
+    low_disk_prune_gb: float | None = None
 
     def all_servers(self) -> list:
         return [s for b in self.bots for s in b.servers]
@@ -257,8 +259,10 @@ def _bot_from_dict(d: dict) -> BotConfig:
 
 def _app_from_dict(doc: dict) -> AppConfig:
     warn = doc.get("low_disk_warn_gb")
+    prune = doc.get("low_disk_prune_gb")
     return AppConfig(bots=[_bot_from_dict(b) for b in (doc.get("bots") or [])],
-                     low_disk_warn_gb=None if warn is None else float(warn))
+                     low_disk_warn_gb=None if warn is None else float(warn),
+                     low_disk_prune_gb=None if prune is None else float(prune))
 
 
 # Track which server had no explicit minecraft_dir so validation can flag it
@@ -275,6 +279,14 @@ def validate_config(app: AppConfig) -> list:
 
     if app.low_disk_warn_gb is not None and app.low_disk_warn_gb < 0:
         problems.append("low_disk_warn_gb must be 0 or more")
+    if app.low_disk_prune_gb is not None and app.low_disk_prune_gb < 0:
+        problems.append("low_disk_prune_gb must be 0 or more")
+    if (app.low_disk_warn_gb is not None and app.low_disk_prune_gb is not None
+            and app.low_disk_warn_gb < app.low_disk_prune_gb):
+        problems.append(
+            f"low_disk_warn_gb ({app.low_disk_warn_gb:g}) is below "
+            f"low_disk_prune_gb ({app.low_disk_prune_gb:g}) -- the warning "
+            "must come before backups are pruned")
     seen_bots = set()
     seen_keys = {}
     # (rcon_host, rcon_port) -> server name. Both default, so two Java servers
