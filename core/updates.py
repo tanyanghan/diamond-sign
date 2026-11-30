@@ -726,6 +726,7 @@ def _invalidate_chain(server) -> None:
     window before the post-update backup — and stays honest if that backup
     never happens.
     """
+    server._marker_repair_chain = ""   # the world/binary was replaced
     try:
         server.save_manifest({}, chain_id="", base_full="")
         marker = server.chain_marker_path

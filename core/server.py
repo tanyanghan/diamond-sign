@@ -26,6 +26,7 @@ from core.presence import reconcile_online
 from utils.backup_utils import (
     CHAIN_MARKER_NAME, META_FILES,
     atomic_write_json, backup_tmp_path, build_file_manifest, clean_stale_tmp,
+    is_full_name,
     finalize_backup_zip, log_mem, new_chain_id, process_rss_mb, prune_lock,
     run_copy_command, trim_memory,
     wait_for_settle,
@@ -114,10 +115,12 @@ class Server:
         # Cleared by bot.py when another server shares this backup dir and
         # zip-name prefix: pruning would then see that server's zips as ours.
         self.retention_enabled = True
-        # The chain this process established with its last full backup. Its
-        # world is the one we just zipped, so a marker that failed to write
-        # for it is repaired rather than taken as "the world was replaced".
-        self._trusted_chain = ""
+        # Set ONLY when the marker write after this process's own full
+        # failed: that chain's world is the one just zipped, so the next
+        # incremental repairs the marker instead of pausing. Cleared by a
+        # successful marker write and whenever the world is replaced
+        # (restore, update) -- a mismatch then still means "not our world".
+        self._marker_repair_chain = ""
 
         # Player-facing state (populated by load_state() once the backend is set):
         # the {player_id: name} registry (backend-sourced), plus recorded
@@ -321,14 +324,19 @@ class Server:
         doesn't match the manifest's chain_id, the chain is considered invalid.
         Returns False (logged) if it couldn't be written.
         """
+        tmp = self.chain_marker_path.with_name(
+            self.chain_marker_path.name + ".tmp")
         try:
-            tmp = self.chain_marker_path.with_name(
-                self.chain_marker_path.name + ".tmp")
             tmp.write_text(chain_id)
             os.replace(tmp, self.chain_marker_path)
+            self._marker_repair_chain = ""
             return True
         except Exception:
             self.log.exception("Failed to write chain marker")
+            try:
+                tmp.unlink(missing_ok=True)  # else it lands in the next backup
+            except OSError:
+                pass
             return False
 
     # --- Admin alerts about backups -------------------------------------------
@@ -377,7 +385,8 @@ class Server:
 
     # --- Retention ---------------------------------------------------------------
 
-    def prune_backups(self, extra_protect=(), verified=(), blocking=False):
+    def prune_backups(self, extra_protect=(), verified=(), blocking=False,
+                      still_needed=None):
         """Delete full backups beyond ``backup.keep_full`` and the incrementals
         built on them (see restore_core.prune_backups for what is kept).
 
@@ -390,18 +399,24 @@ class Server:
         if not self.retention_enabled:
             return {"skipped": "name clash"}
         try:
-            return self._prune_locked(keep, extra_protect, verified, blocking)
+            return self._prune_locked(keep, extra_protect, verified, blocking,
+                                      still_needed)
         except Exception as e:
             self.log.exception("Retention failed")
             self.alert_limited("error", f"\u26a0\ufe0f {self.config.name}: old "
                                f"backups couldn't be pruned ({e}).")
             return {"skipped": "error"}
 
-    def _prune_locked(self, keep, extra_protect, verified, blocking):
+    def _prune_locked(self, keep, extra_protect, verified, blocking,
+                      still_needed):
         backup_dir = self.config.backup_dir
         with prune_lock(backup_dir, blocking=blocking) as got:
             if not got:
                 return {"skipped": "busy"}
+            # Decided under the shared lock: another server's prune of the
+            # same disk can't free the space between this check and ours.
+            if still_needed is not None and not still_needed():
+                return {"skipped": "not needed"}
             try:
                 base = self.read_manifest_base()
             except Exception as e:
@@ -589,9 +604,10 @@ class Server:
         picked at the start: finalize never overwrites a same-second name).
         Every outcome is reported (``report("full", ...)``) for admin alerts.
         """
-        if not self.backend.is_available():
-            raise RuntimeError("Server backend not available")
         try:
+            if not self.backend.is_available():
+                raise RuntimeError(f"{self.config.name} isn't running "
+                                   "(server backend not available)")
             path = self._run_backup(status_cb, offline)
         except Exception as e:
             self.report("full", False, str(e))
@@ -739,7 +755,6 @@ class Server:
             chain_id = new_chain_id(backup_dir)
             self.save_manifest(baseline, chain_id=chain_id,
                                base_full=final_path.name)
-            self._trusted_chain = chain_id
             # Dedup state only once the new chain is the live one: with the
             # manifest unsaved, incrementals continue the OLD chain and must
             # not skip players whose only copy is in this standalone full.
@@ -750,6 +765,7 @@ class Server:
                               chain_id, final_path.name)
                 self.report("chain", True)
             else:
+                self._marker_repair_chain = chain_id
                 self.report("chain", False, "couldn't write the chain marker "
                             "after a full backup (incrementals carry on; it is "
                             "rewritten on the next one)")
@@ -811,7 +827,7 @@ class Server:
             # clears a mismatched manifest, but on a full disk that clear can
             # fail -- extending the old chain then would mix two worlds.
             marker = self.read_chain_marker()
-            if marker != chain_id and chain_id == self._trusted_chain:
+            if marker != chain_id and chain_id == self._marker_repair_chain:
                 self.log.info("Incremental backup: rewriting the chain marker "
                               "for chain %s", chain_id)
                 self.write_chain_marker(chain_id)
@@ -823,7 +839,8 @@ class Server:
                 self.report("chain", False, "incremental backups are skipped: the "
                             "world no longer matches the backup chain -- run /backup")
                 return None
-            if not base_full or not (backup_dir / base_full).is_file():
+            if not is_full_name(base_full, mc_dir.name) \
+                    or not (backup_dir / base_full).is_file():
                 self.log.warning("Incremental backup skipped: the chain's full "
                                  "backup %s is missing", base_full or "(none)")
                 self.report("chain", False, "incremental backups are skipped: the "
@@ -1132,6 +1149,7 @@ class Server:
         warn = self.config.restore_warning_seconds
         mc_dir = self.config.minecraft_dir
         down = safe_abort = restored = relaunched = False
+        self._marker_repair_chain = ""   # the world is about to be replaced
         staging = old_world = summary = None
 
         # Prefer the STAGED path: extract into a sibling directory while the

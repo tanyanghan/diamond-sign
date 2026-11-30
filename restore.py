@@ -282,13 +282,23 @@ def main():
 
     # Hold the bot's prune lock for the whole run, so it can't delete the
     # chain this restore is reading. (Best run with the bot stopped anyway.)
-    with prune_lock(backup_dir) as got:
+    try:
+        lock = prune_lock(backup_dir)
+        got = lock.__enter__()
+    except OSError as e:
+        print(f"Warning: couldn't lock {backup_dir} against the bot's backup "
+              f"pruning ({e}). Make sure the bot is stopped.", file=sys.stderr)
+        lock, got = None, True
+    try:
         if not got:
             print("The bot is pruning old backups in this folder right now -- "
                   "retry in a minute.", file=sys.stderr)
             sys.exit(1)
         _restore(args, backup_dir, target_dir, manifest_path, exclude, copy_cmd,
                  preserve, establish, server_name)
+    finally:
+        if lock is not None:
+            lock.__exit__(None, None, None)
 
 
 def _restore(args, backup_dir, target_dir, manifest_path, exclude, copy_cmd,

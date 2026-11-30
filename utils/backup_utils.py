@@ -217,6 +217,16 @@ RE_FULL = re.compile(r'^(.+?)_(\d{8}_\d{6})\.zip$')
 RE_INCR = re.compile(r'^(.+?)_incr_([0-9a-f]{8})_(\d{8}_\d{6})\.zip$')
 
 
+def is_full_name(name, prefix: str) -> bool:
+    """True if ``name`` is exactly a full-backup filename of server ``prefix``
+    (a bare name, as the code writes it into manifests and _meta.json)."""
+    if not isinstance(name, str) or RE_INCR.fullmatch(name):
+        return False
+    m = RE_FULL.fullmatch(name)
+    return m is not None and m.group(1) == prefix and "/" not in name \
+        and "\\" not in name
+
+
 def scan_existing_chain_ids(backup_dir: Path) -> set:
     """Scan backup directory for chain IDs already used in incremental filenames.
 
@@ -599,6 +609,7 @@ def atomic_write_json(path: Path, data) -> None:
 # process lock is what keeps two of the bot's own servers from skipping each
 # other; without fcntl -- Windows -- only the process lock applies.)
 _PRUNE_PROCESS_LOCK = threading.Lock()
+PRUNE_LOCK_NAME = ".diamondsign.lock"   # fallback where a dir can't be flocked
 
 
 @contextmanager
@@ -616,16 +627,30 @@ def prune_lock(backup_dir: Path, blocking: bool = False):
             fcntl = None
         if fcntl is not None:
             backup_dir.mkdir(parents=True, exist_ok=True)
+            mode = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
             # flock the directory itself: no lock file to create, which a
-            # completely full disk (the case pruning exists for) could refuse.
+            # completely full disk (the case pruning exists for) could
+            # refuse. NFS emulates flock with byte-range locks, which need a
+            # writable fd -- there, fall back to a lock file.
             fd = os.open(backup_dir, os.O_RDONLY)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+                fcntl.flock(fd, mode)
             except BlockingIOError:
                 os.close(fd)
                 fd = None
                 yield False
                 return
+            except OSError:
+                os.close(fd)
+                fd = os.open(backup_dir / PRUNE_LOCK_NAME,
+                             os.O_CREAT | os.O_RDWR, 0o644)
+                try:
+                    fcntl.flock(fd, mode)
+                except BlockingIOError:
+                    os.close(fd)
+                    fd = None
+                    yield False
+                    return
         yield True
     finally:
         if fd is not None:

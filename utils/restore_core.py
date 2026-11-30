@@ -30,6 +30,7 @@ from pathlib import Path
 from .backup_utils import (
     CHAIN_MARKER_NAME, META_FILES, RE_FULL, RE_INCR,
     atomic_write_json, backup_tmp_path, build_file_manifest, finalize_backup_zip,
+    is_full_name,
     new_chain_id, run_copy_command, validate_backup_zip,
 )
 
@@ -255,11 +256,7 @@ def prune_backups(backup_dir: Path, prefix: str, keep_full: int, *,
         for m in members:
             meta = read_incr_meta(m["path"])
             base = meta.get("base_full") if isinstance(meta, dict) else None
-            ok = (isinstance(base, str) and not RE_INCR.match(base)
-                  and (m_full := RE_FULL.match(base)) is not None
-                  and m_full.group(1) == prefix and "/" not in base
-                  and "\\" not in base)
-            bases.add(base if ok else None)
+            bases.add(base if is_full_name(base, prefix) else None)
         if len(bases) == 1 and None not in bases:
             chain_base[chain_id] = bases.pop()
         else:

@@ -824,7 +824,7 @@ def test_round2_fixes():
         # A chain this process made repairs a marker that failed to write.
         make_zip(srv.config.backup_dir / "mc_20261101_040000.zip")
         srv.write_chain_marker("stale")
-        srv._trusted_chain = "c1"
+        srv._marker_repair_chain = "c1"
         seen.clear()
         out = srv.run_incremental_backup()
         check(out is not None and srv.read_chain_marker() == "c1"
@@ -882,6 +882,68 @@ def test_round2_fixes():
                 server_mod.wait_for_settle = real
             check(committed == ([{"p": "h"}] if manifest_ok else []),
                   f"manifest saved={manifest_ok}: hashes committed={committed}")
+
+
+def test_round3_fixes():
+    print("review round 3")
+    check(not backup_utils.is_full_name("mc_20261101_040000.zip\n", "mc"),
+          "trailing newline is not a full name")
+    check(backup_utils.is_full_name("mc_20261101_040000.zip", "mc")
+          and not backup_utils.is_full_name("./mc_20261101_040000.zip", "mc")
+          and not backup_utils.is_full_name("mc_incr_00000000_20261101_040000.zip", "mc"),
+          "exact names only")
+
+    with tempfile.TemporaryDirectory() as t:
+        srv, alerts = make_server(Path(t))
+        mc = srv.config.minecraft_dir
+        (mc / "level.dat").write_text("x")
+        srv.backend = types.SimpleNamespace(
+            is_available=lambda: True, begin_save=lambda l: None,
+            files_ready=lambda l: None, end_save=lambda l: None,
+            checkpoint_open_sessions=lambda: None)
+        import core.server as server_mod
+        real = server_mod.wait_for_settle
+        server_mod.wait_for_settle = lambda *a, **k: {}
+        try:
+            srv.run_backup()                       # marker written fine
+            chain = json.loads(srv.manifest_path.read_text())["chain_id"]
+            check(srv.read_chain_marker() == chain and not srv._marker_repair_chain,
+                  "successful marker write: no repair flag")
+            # The world is replaced while the bot keeps running.
+            srv.chain_marker_path.unlink()
+            (mc / "level.dat").write_text("another world")
+            check(srv.run_incremental_backup() is None
+                  and srv.read_chain_marker() == "",
+                  "replaced world is NOT attached to the old chain")
+
+            # A failed marker write sets the flag and leaves no temp behind.
+            real_replace = os.replace
+
+            def no_replace(a, b):
+                if str(b).endswith(".diamondsign_chain"):
+                    raise OSError(28, "No space left on device")
+                return real_replace(a, b)
+            os.replace = no_replace
+            try:
+                srv.run_backup()
+            finally:
+                os.replace = real_replace
+            chain = json.loads(srv.manifest_path.read_text())["chain_id"]
+            check(srv._marker_repair_chain == chain
+                  and not (mc / ".diamondsign_chain.tmp").exists(),
+                  "failed marker write: repair flag set, temp removed")
+        finally:
+            server_mod.wait_for_settle = real
+
+        # Server down: run_backup itself reports.
+        srv._report_state.clear()
+        srv.backend = types.SimpleNamespace(is_available=lambda: False)
+        try:
+            srv.run_backup()
+        except RuntimeError:
+            pass
+        check(alerts and "isn't running" in alerts[-1],
+              f"run_backup reports a down server ({alerts[-1:]})")
 
 
 def test_validate_chain_full_disk():
