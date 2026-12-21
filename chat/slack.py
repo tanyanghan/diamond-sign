@@ -25,6 +25,11 @@ logger = logging.getLogger("diamondsign")
 # Slack hard limit is 40k chars; keep well under for readable, un-truncated posts.
 _MAX_LEN = 3500
 
+# apps.connections.open can report a temporary failure in an HTTP 200 body.
+_RETRYABLE_SOCKET_ERRORS = {
+    "internal_error", "service_unavailable", "fatal_error", "request_timeout", "ratelimited",
+}
+
 
 class _SlackNetworkErrorFilter(logging.Filter):
     """Collapse slack_sdk's noisy transient network / reconnect errors into a
@@ -180,17 +185,18 @@ class SlackAdapter(ChatAdapter):
                         break
             except SlackApiError as exc:
                 status = exc.response.status_code
-                if status != 429 and status < 500:
+                code = exc.response.get("error")
+                if status != 429 and status < 500 and code not in _RETRYABLE_SOCKET_ERRORS:
                     raise
-                logger.warning("Slack: HTTP %s opening socket, retrying in %ds",
-                               status, delay)
+                logger.warning("Slack: HTTP %s (%s) opening socket, retrying in %ds",
+                               status, code, delay)
             except OSError as exc:
                 logger.warning("Slack: socket connection failed (%s), retrying in %ds",
                                type(exc).__name__, delay)
             finally:
                 handler.close()
 
-            if self._stopped.wait(delay):
+            if self._stopped.is_set() or self._stopped.wait(delay):
                 return
             delay = min(delay * 2, 300)
 
