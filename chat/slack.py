@@ -9,8 +9,13 @@ announcements go out via ``chat.postMessage``; monospace uses triple backticks.
 
 import logging
 import re
+import threading
+import time
+from collections import deque
+from queue import Queue
 
 from slack_bolt import App
+from slack_sdk.errors import SlackApiError
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
 from .base import ChatAdapter, Context, chunk_text
@@ -46,10 +51,22 @@ class _SlackNetworkErrorFilter(logging.Filter):
         "timed out",
     )
 
+    def __init__(self):
+        super().__init__()
+        self._next_pipe_log = 0.0
+
     def filter(self, record) -> bool:
         if not record.name.startswith("slack"):
             return True  # not ours — leave every other record untouched
         msg = record.getMessage()
+        if "BrokenPipeError" in msg:
+            # Each output handler keeps its own throttle. The adapter also
+            # reports every transport restart with the next retry delay.
+            now = time.monotonic()
+            if now < self._next_pipe_log:
+                return False
+            self._next_pipe_log = now + 60
+            return True
         if any(p in msg for p in self._TRANSIENT):
             logger.warning("Slack: network error, retrying...")
             return False  # drop the raw multi-line SDK error
@@ -62,10 +79,9 @@ class _SlackNetworkErrorFilter(logging.Filter):
         mc_handlers = logging.getLogger("diamondsign").handlers
         if not mc_handlers:
             return  # logging not set up yet; nothing to attach to
-        filt = cls()
         for h in mc_handlers:
             if not any(isinstance(f, cls) for f in h.filters):
-                h.addFilter(filt)
+                h.addFilter(cls())
         for name in ("slack_sdk", "slack_bolt"):
             lg = logging.getLogger(name)
             for h in mc_handlers:
@@ -96,7 +112,8 @@ class SlackAdapter(ChatAdapter):
         # (make_adapters runs before start(); auth happens when the socket opens).
         self._app = App(token=config.slack_bot_token,
                         token_verification_enabled=False)
-        self._handler = None
+        self._stopped = threading.Event()
+        self._errors = Queue()
 
     def start(self, dispatch) -> None:
         @self._app.command(re.compile(r"/.*"))
@@ -129,15 +146,57 @@ class SlackAdapter(ChatAdapter):
             except Exception:
                 logger.exception("Slack: failed handling command")
 
-        self._handler = SocketModeHandler(self._app, self.config.slack_app_token)
-        self._handler.start()  # blocking
+        self._run_socket()
+
+    def _run_socket(self):
+        # Keep command registration on the shared Bolt app. Only replace the
+        # transport, and never close it from one of its own worker callbacks.
+        delay = 10
+        while not self._stopped.is_set():
+            errors = self._errors = Queue()
+            if self._stopped.is_set():
+                return
+
+            def on_error(error, inbox=errors):
+                if isinstance(error, BrokenPipeError):
+                    inbox.put(time.monotonic())
+
+            handler = SocketModeHandler(self._app, self.config.slack_app_token)
+            handler.client.on_error_listeners.append(on_error)
+            try:
+                handler.connect()
+                started = time.monotonic()
+                recent = deque(maxlen=3)
+                while not self._stopped.is_set():
+                    when = errors.get()
+                    if when is None:
+                        return
+                    recent.append(when)
+                    if len(recent) == 3 and when - recent[0] <= 60:
+                        if recent[0] - started >= 300:
+                            delay = 10
+                        logger.warning("Slack: 3 broken pipes within 60s, "
+                                       "restarting Socket Mode in %ds", delay)
+                        break
+            except SlackApiError as exc:
+                status = exc.response.status_code
+                if status != 429 and status < 500:
+                    raise
+                logger.warning("Slack: HTTP %s opening socket, retrying in %ds",
+                               status, delay)
+            except OSError as exc:
+                logger.warning("Slack: socket connection failed (%s), retrying in %ds",
+                               type(exc).__name__, delay)
+            finally:
+                handler.close()
+
+            if self._stopped.wait(delay):
+                return
+            delay = min(delay * 2, 300)
 
     def stop(self) -> None:
-        if self._handler is not None:
-            try:
-                self._handler.close()
-            except Exception:
-                logger.exception("Slack: handler close failed")
+        self._stopped.set()
+        self._errors.put(None)
 
     def send(self, chat_id, text, *, monospace=False, reply_to=None) -> None:
         # Chunk first, then wrap each chunk, so a code block is never split.
