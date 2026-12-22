@@ -1,5 +1,8 @@
 """Offline Slack Socket Mode recovery tests."""
+import http.client
+import json
 import logging
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -7,7 +10,8 @@ from unittest.mock import Mock, patch
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.slack_response import SlackResponse
 
-from chat.slack import SlackAdapter, SocketModeHandler, _SlackNetworkErrorFilter
+from chat.slack import (
+    SlackAdapter, SocketModeHandler, _log_broken_pipe, _SlackNetworkErrorFilter)
 
 
 class SlackRecoveryTests(unittest.TestCase):
@@ -59,6 +63,48 @@ class SlackRecoveryTests(unittest.TestCase):
         for handler in handlers:
             handler.connect.assert_called_once()
             handler.close.assert_called_once()
+
+    def test_unexpected_connect_and_close_errors_are_retried(self):
+        failures = [http.client.IncompleteRead(b""), http.client.BadStatusLine("x"),
+                    json.JSONDecodeError("bad", "<html>", 0), self._api_failure("not_json")]
+        handlers = [Mock() for _ in range(5)]
+        for handler, failure in zip(handlers, failures):
+            handler.connect.side_effect = failure
+        handlers[0].close.side_effect = OSError("close failed")
+        handlers[4].connect.side_effect = self.adapter.stop
+        with patch("chat.slack.SocketModeHandler", side_effect=handlers), (
+            patch.object(self.adapter._stopped, "wait", return_value=False)
+        ) as wait, self.assertLogs("diamondsign", "WARNING") as logs:
+            self.adapter._run_socket()
+        self.assertEqual([args[0] for args, _ in wait.call_args_list], [10, 20, 40, 80])
+        self.assertIn("handler close failed", "\n".join(logs.output))
+        handlers[4].connect.assert_called_once()
+
+    def test_broken_pipe_log_names_failing_thread_and_call(self):
+        client = Mock()
+        client.session_id.return_value = "session-1"
+
+        def read():
+            raise BrokenPipeError()
+
+        def receive():
+            try:
+                read()
+            except BrokenPipeError as exc:
+                _log_broken_pipe(client, exc)
+
+        with self.assertLogs("diamondsign", "WARNING") as logs:
+            thread = threading.Thread(target=receive, name="receiver")
+            thread.start()
+            thread.join()
+        self.assertIn(f"in read on thread receiver (id {thread.native_id}), "
+                      "session session-1", logs.output[0])
+
+    def test_broken_pipe_diagnostics_never_raise(self):
+        client = Mock()
+        client.session_id.side_effect = RuntimeError("boom")
+        with self.assertLogs("diamondsign", "ERROR"):
+            _log_broken_pipe(client, BrokenPipeError())
 
     def test_invalid_auth_is_fatal(self):
         handler = Mock()
