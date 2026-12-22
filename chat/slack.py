@@ -34,19 +34,33 @@ _FATAL_SOCKET_ERRORS = {
 }
 
 
-def _log_broken_pipe(client, error) -> None:
+def _fatal_error_code(exc):
+    """Return Slack's error code if ``exc`` is a permanent rejection, else None.
+    HTTP 429 and 5xx are always temporary, whatever the body says, and a proxy
+    can put anything at all in the body."""
+    if not isinstance(exc, SlackApiError):
+        return None
+    status = getattr(exc.response, "status_code", 200)
+    data = getattr(exc.response, "data", exc.response)
+    code = data.get("error") if isinstance(data, dict) else None
+    if status == 429 or status >= 500 or not isinstance(code, str):
+        return None
+    return code if code in _FATAL_SOCKET_ERRORS else None
+
+
+def _log_socket_error(client, error) -> None:
     """Record which thread and call failed. The SDK runs error listeners on the
     failing thread, so different sessions all failing in ``read`` on the same
     thread id is the signature of python-slack-sdk #2268."""
     try:
         thread = threading.current_thread()
         frames = traceback.extract_tb(error.__traceback__)
-        logger.warning("Slack: broken pipe in %s on thread %s (id %s), session %s",
-                       frames[-1].name if frames else "unknown", thread.name, thread.native_id,
-                       client.session_id())
+        logger.warning("Slack: %s in %s on thread %s (id %s), session %s",
+                       type(error).__name__, frames[-1].name if frames else "unknown",
+                       thread.name, thread.native_id, client.session_id())
     except Exception:
         # Raising here would stop the SDK from cleaning up the failed session.
-        logger.exception("Slack: broken pipe diagnostics failed")
+        logger.exception("Slack: socket error diagnostics failed")
 
 
 class _SlackNetworkErrorFilter(logging.Filter):
@@ -179,22 +193,24 @@ class SlackAdapter(ChatAdapter):
         # the SDK reads every session on one thread, and a dropped connection can
         # leave a stale OpenSSL error there that breaks all later sessions. A new
         # handler brings a new thread. Reconsider this once the SDK is fixed.
+        # The stale error decides the exception type, so count every OSError.
         delay = 10
         while not self._stopped.is_set():
             errors = self._errors = Queue()
             if self._stopped.is_set():
                 return
 
-            handler = SocketModeHandler(self._app, self.config.slack_app_token)
-
-            # Runs on the SDK thread that failed.
-            def on_error(error, inbox=errors, client=handler.client):
-                if isinstance(error, BrokenPipeError):
-                    inbox.put(time.monotonic())
-                    _log_broken_pipe(client, error)
-
-            handler.client.on_error_listeners.append(on_error)
+            handler = None
             try:
+                handler = SocketModeHandler(self._app, self.config.slack_app_token)
+
+                # Runs on the SDK thread that failed.
+                def on_error(error, inbox=errors, client=handler.client):
+                    if isinstance(error, OSError):
+                        inbox.put(time.monotonic())
+                        _log_socket_error(client, error)
+
+                handler.client.on_error_listeners.append(on_error)
                 handler.connect()
                 started = time.monotonic()
                 recent = deque(maxlen=3)
@@ -206,20 +222,24 @@ class SlackAdapter(ChatAdapter):
                     if len(recent) == 3 and when - recent[0] <= 60:
                         if recent[0] - started >= 300:
                             delay = 10
-                        logger.warning("Slack: 3 broken pipes within 60s, "
+                        logger.warning("Slack: 3 socket errors within 60s, "
                                        "restarting Socket Mode in %ds", delay)
                         break
             except Exception as exc:
-                code = exc.response.get("error") if isinstance(exc, SlackApiError) else None
-                if code in _FATAL_SOCKET_ERRORS:
+                code = _fatal_error_code(exc)
+                if code:
+                    logger.error("Slack: adapter stopped, Slack rejected the app token (%s). "
+                                 "Fix the token or app settings and restart the bot.", code)
                     raise
+                detail = " ".join(str(exc).split())[:200]  # may be a whole HTML page
                 logger.warning("Slack: opening socket failed (%s: %s), retrying in %ds",
-                               type(exc).__name__, code or exc, delay)
+                               type(exc).__name__, detail, delay)
             finally:
-                try:
-                    handler.close()
-                except Exception:
-                    logger.exception("Slack: handler close failed")
+                if handler is not None:
+                    try:
+                        handler.close()
+                    except Exception:
+                        logger.exception("Slack: handler close failed")
 
             if self._stopped.is_set() or self._stopped.wait(delay):
                 return
