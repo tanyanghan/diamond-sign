@@ -1,11 +1,14 @@
 watchdog
 pyTelegramBotAPI
 slack_bolt
+slack_sdk>=3.53.0
 mcrcon
 windows-curses; sys_platform == "win32"
 # pyTelegramBotAPI / slack_bolt are the chat-platform SDKs. Each is only needed
 # for a bot's configured ``platforms`` (both adapters import their SDK lazily),
 # but both install cleanly everywhere so they're listed for a one-step setup.
+# slack_sdk comes with slack_bolt, but Bolt accepts much older releases. Those can
+# fail to close a dropped Socket Mode session and leave its threads running.
 # Bedrock per-player restore needs amulet-leveldb + amulet-nbt. They are NOT
 # listed here because amulet-leveldb has no Linux wheels and its sdist needs a
 # specific build toolchain — installing them here would break this whole file
