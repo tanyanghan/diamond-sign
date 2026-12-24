@@ -21,6 +21,12 @@ AUTH_PATH = Path(__file__).resolve().parent.parent / "auth.json"
 auth_lock = threading.Lock()
 
 
+class AuthError(Exception):
+    """auth.json exists but can't be trusted. The bot must not start: an
+    empty doc in its place would leave every platform's admin unclaimed, and
+    the next person to DM the bot would become admin."""
+
+
 def _normalize_ns(ns: dict) -> dict:
     """Normalize one platform's auth namespace: string IDs throughout.
 
@@ -65,17 +71,31 @@ def load_auth(path: Path, bots: list) -> dict:
     stringified). Any bot namespaces already on disk for bots not in this run
     are carried through untouched. Top-level or platform entries that aren't the
     expected ``{bot: {platform: ns}}`` shape are ignored rather than crashing
-    startup (there is no migration of older on-disk shapes).
+    startup (there is no migration of older on-disk shapes) -- for bots not
+    in this run. A file that can't be parsed, or a configured bot's entry in
+    the wrong shape, raises ``AuthError`` instead.
     """
     data = {}
     if path.exists():
+        # Fail CLOSED. Carrying on with an empty doc here used to mean: no
+        # admin on any platform, so whoever DMs the bot next claims it, and
+        # that first save then overwrites every bot's chats and moderators.
+        fix = (f"Fix or restore {path} and start again. (Delete it only to "
+               "start over with no admin: the first person to DM the bot "
+               "then becomes admin.)")
         try:
             with open(path) as f:
                 data = json.load(f)
-        except Exception:
-            logger.exception("Failed to load auth.json")
-    if not isinstance(data, dict):
-        data = {}
+        except Exception as e:
+            raise AuthError(f"{path} exists but can't be read: {e}\n{fix}") from e
+        if not isinstance(data, dict):
+            raise AuthError(f"{path} is not a JSON object.\n{fix}")
+        for b in bots:
+            bns = data.get(b.name, {})
+            if not isinstance(bns, dict) or not all(
+                    isinstance(ns, dict) for ns in bns.values()):
+                raise AuthError(f"{path}: the entry for bot '{b.name}' is "
+                                f"not in the expected shape.\n{fix}")
     for b in bots:
         data.setdefault(b.name, {})
     return {bname: {p: _normalize_ns(ns) for p, ns in bns.items()
@@ -88,6 +108,10 @@ def save_auth(auth: dict, path: Path) -> None:
     tmp = path.with_name(path.name + ".tmp")
     with open(tmp, "w") as f:
         json.dump(auth, f, indent=2)
+    try:
+        os.chmod(tmp, 0o600)  # who may command the servers: owner-only
+    except OSError:
+        pass
     os.replace(tmp, path)
 
 

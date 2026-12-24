@@ -34,6 +34,15 @@ _FATAL_SOCKET_ERRORS = {
 }
 
 
+def _escape(text: str) -> str:
+    """Escape Slack's three control characters, as its API asks for any text
+    that isn't meant as markup. Much of what the bot posts is text players
+    chose -- chat, death messages naming a renamed item -- and unescaped,
+    ``<!channel>`` pings everyone and ``<https://x|label>`` posts a link
+    wearing a different label. The bot itself never sends Slack markup."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def _fatal_error_code(exc):
     """Return Slack's error code if ``exc`` is a permanent rejection, else None.
     HTTP 429 and 5xx are always temporary, whatever the body says, and a proxy
@@ -253,6 +262,12 @@ class SlackAdapter(ChatAdapter):
         # Chunk first, then wrap each chunk, so a code block is never split.
         limit = _MAX_LEN - 8 if monospace else _MAX_LEN  # 8 covers ```\n…\n```
         for chunk in chunk_text(text, limit):
+            # Escaped AFTER chunking (Slack's own limit is far above ours, so
+            # the growth is harmless, and an entity is never cut in half).
+            chunk = _escape(chunk)
+            if monospace:
+                # A ``` in the text would close the code block early.
+                chunk = chunk.replace("```", "`\u200b`\u200b`")
             body = f"```\n{chunk}\n```" if monospace else chunk
             try:
                 self._app.client.chat_postMessage(channel=chat_id, text=body)

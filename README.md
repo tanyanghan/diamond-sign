@@ -370,13 +370,15 @@ Java's. Run the server inside a terminal multiplexer (tmux or screen — byobu
 wraps either) so the bot can type commands on its stdin.
 
 **Command injection.** The bot sends commands via the tmux/screen session hosting
-the server. It auto-detects the session, or you can pin it with the server's
-`mux.session`. If no session is found, the bot logs a clear message and skips that
-server. The bot must run as the **same user** that owns the session (it can only
+the server. Name it with the server's `mux.session`. Left blank, the bot uses the
+session only if it is the **only** tmux/screen session running and this is the only
+server in the config; it never picks one of several, because what it types there
+includes `stop`, Ctrl-C and the start command. If no session is found, the bot logs
+a clear message and skips that server. The bot must run as the **same user** that owns the session (it can only
 see that user's sessions).
 
 **Setting `mux.session`.** This is the session **name**, not the multiplexer type
-— `"tmux"` is wrong. Leave it blank to auto-detect the first live session, or set:
+— `"tmux"` is wrong. Set:
 
 - `"session": "<session>"` — e.g. `"1"`
 - `"session": "<session>:<window>"` — pin a specific window (recommended)
@@ -621,7 +623,7 @@ preserved through backup and restore.
 | `dir` | Where backup zips are saved | `~/minecraft_backup` |
 | `schedule` | `daily`, `weekly` (Monday), or `monthly` (1st) | `daily` |
 | `hour` | Hour of day (0–23) for the scheduled backup | `4` |
-| `copy_cmd` | Shell command to copy the zip off-server; `{file}` → the full zip path | *(empty — disabled)* |
+| `copy_cmd` | Shell command to copy the zip off-server; `{file}` → the full zip path (shell-quoted for you). Runs in the background after the backup, so a slow upload doesn't hold up the next one | *(empty — disabled)* |
 | `keep_full` | Full backups to keep, with the incrementals built on them (see [Retention](#retention-and-disk-space)); `0` keeps everything | `2` |
 | `pre_restore_backup` | `/restore`: take a full backup of the current world before wiping it | `false` |
 | `restore_warning_seconds` | `/restore`: in-game warning lead time before the stop | `15` |
@@ -1137,11 +1139,19 @@ Process-wide state (repo root, git-ignored):
   auto-migrated on load.
 - `diamondsign.json` — your config. `.env` (if present) is legacy, read only to
   migrate once.
-- `logs/log_<YYYYMMDD_HHMMSS>.txt` — a new log file per bot start.
+- `logs/log_<YYYYMMDD_HHMMSS>.txt` — a new log file per bot start. A file rolls
+  over at 20 MB (5 pieces kept), and files from all but the last 30 starts are
+  deleted.
 
 To reset a server to fresh state, delete its `data/<name>/` directory. To reset
 authorisation, delete `auth.json`. To force a fresh backup chain for a server,
 delete its `data/<name>/backup_manifest.json` and `<minecraft_dir>/.diamondsign_chain`.
+
+If `auth.json` exists but can't be read or parsed, the bot refuses to start rather
+than run with no admin on record (the next person to message it would become
+admin). Fix or restore the file, or delete it to start over on purpose. Other
+state files that can't be parsed are set aside as `<name>.corrupt-<timestamp>`
+instead of being overwritten.
 
 ### Source layout
 

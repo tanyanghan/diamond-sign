@@ -55,7 +55,7 @@
             "console_log": null
           },
           "minecraft_dir": "/srv/bedrock",
-          "mux": { "session": "", "start_cmd": "" },
+          "mux": { "session": "0:bedrock", "start_cmd": "" },
           "chat_relay": true,
           "updates": { "enabled": true },
           "backup": {

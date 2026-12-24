@@ -478,7 +478,7 @@ def test_scan_lock_and_temp_file():
     (logs / "2026-11-20-1.log").write_text("a real log, not ours\n")
     seen = []
     srv.config.log_path = logs / "latest.log"
-    cmds._scan_logs(lambda path, date, s: seen.append(path.read_text()) or 0, srv)
+    cmds._scan_logs(lambda lines, date, s: seen.append("".join(lines)) or 0, srv)
     check("archived\n" in seen, "the archive is scanned")
     check((logs / "2026-11-20-1.log").read_text() == "a real log, not ours\n",
           "a same-named .log beside the archive is left untouched")

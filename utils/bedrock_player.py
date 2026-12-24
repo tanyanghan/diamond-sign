@@ -16,6 +16,7 @@ wheels; only the functions that touch the db require them.
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -269,11 +270,40 @@ def read_sidecar(zip_path) -> dict:
     """Read SIDECAR_NAME from a backup zip; {} if absent/unreadable."""
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
-            if SIDECAR_NAME in zf.namelist():
-                return json.loads(zf.read(SIDECAR_NAME))
+            try:
+                zf.getinfo(SIDECAR_NAME)
+            except KeyError:
+                return {}
+            data = json.loads(zf.read(SIDECAR_NAME))
+            return data if isinstance(data, dict) else {}
     except Exception:
         pass
     return {}
+
+
+# (path, size, mtime_ns) -> the identities whose data that zip's sidecar holds.
+# Listing a player's restore points asks this of EVERY backup zip, and a
+# sidecar is megabytes of hex to parse; a published zip never changes.
+_IDENTITY_CACHE: dict = {}
+
+
+def sidecar_identities(zip_path) -> frozenset:
+    """The MsaId/SelfSignedId values ``resolve_from_sidecar`` would resolve
+    from this zip's sidecar (empty if it has none or can't be read)."""
+    try:
+        st = os.stat(zip_path)
+    except OSError:
+        return frozenset()
+    key = (str(zip_path), st.st_size, st.st_mtime_ns)
+    found = _IDENTITY_CACHE.get(key)
+    if found is None:
+        sidecar = read_sidecar(zip_path)
+        found = frozenset(i for i in sidecar.get("mappings", {})
+                          if resolve_from_sidecar(sidecar, i))
+        if len(_IDENTITY_CACHE) >= 8192:
+            _IDENTITY_CACHE.clear()
+        _IDENTITY_CACHE[key] = found
+    return found
 
 
 def sidecar_value(entry: dict) -> bytes:

@@ -24,14 +24,15 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from utils.backup_utils import RE_FULL, RE_INCR
+from utils.backup_utils import (RE_FULL, RE_INCR, atomic_write_json,
+                                quarantine_corrupt)
 from utils.config import get_level_name
 from utils.logtail import split_complete_lines
 from .base import (
     ServerBackend, BackendUnavailable, EVENT_JOIN, EVENT_LEAVE, EVENT_DEATH,
     CAP_PLAYER_RESTORE, CAP_STATS, MSG_PREFIX, free_space_problem,
 )
-from .mux import detect
+from .mux import AmbiguousSession, detect
 
 logger = logging.getLogger("diamondsign")
 
@@ -46,8 +47,21 @@ _players_lock = threading.Lock()
 _stats_lock = threading.Lock()
 
 # Serialises response-capturing commands so two concurrent captures can't read
-# each other's console.log output.
-_capture_lock = threading.Lock()
+# each other's console.log output. One lock per console.log, i.e. per server:
+# a single process-wide lock made every server queue behind whichever one was
+# being asked something (a `list` capture takes up to five seconds), so /online
+# across three servers took three times as long as it needed to.
+_capture_locks: dict = {}
+_capture_locks_guard = threading.Lock()
+
+
+def _capture_lock_for(backend) -> threading.Lock:
+    key = str(getattr(getattr(backend, "config", None), "log_path", ""))
+    with _capture_locks_guard:
+        return _capture_locks.setdefault(key, threading.Lock())
+
+# How long a resolved mux target is trusted before is_available() looks again.
+_MUX_RECHECK_SECONDS = 30.0
 
 
 def _rawtext_escape(text: str) -> str:
@@ -68,38 +82,56 @@ def _rawtext_escape(text: str) -> str:
     return "".join(out)
 
 
-def _load_players(path) -> dict:
+class _Unreadable(dict):
+    """What ``_load_state`` answers for a file that exists but couldn't be
+    read. Empty to readers; ``_save_state`` refuses to write it back."""
+
+
+def _load_state(path) -> dict:
+    """A state file as a dict; {} if it doesn't exist yet.
+
+    Most callers load, change one entry and save the result, so what this
+    returns for a file it can't use decides whether data survives:
+      - can't be READ right now (permissions, I/O): an ``_Unreadable`` -- it
+        reads as empty, but saving it is refused, where a plain {} had the
+        caller save its one entry over the whole file.
+      - can't be PARSED: set it aside as ``<name>.corrupt-<ts>`` and start
+        empty, so the contents can still be recovered by hand.
+    """
     try:
-        return json.loads(path.read_text())
+        text = path.read_text()
     except FileNotFoundError:
         return {}
-    except Exception:
-        logger.exception("Failed to read bedrock_players.json")
+    except OSError:
+        logger.exception("Failed to read %s", path.name)
+        return _Unreadable()
+    try:
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+        return data
+    except ValueError:
+        moved = quarantine_corrupt(path)
+        logger.error("%s is not valid JSON; set aside as %s and starting empty",
+                     path, moved.name if moved else "(could not be moved)")
         return {}
 
 
-def _save_players(path, data: dict) -> None:
+def _save_state(path, data: dict) -> None:
+    # Atomic: these are rewritten on every join and leave, and a crash
+    # mid-write used to leave a truncated file that then read as "no players".
+    if isinstance(data, _Unreadable):
+        logger.error("Not writing %s: it could not be read, and saving now "
+                     "would replace its contents", path.name)
+        return
     try:
-        path.write_text(json.dumps(data, indent=2))
+        atomic_write_json(path, data, indent=2)
     except Exception:
-        logger.exception("Failed to write bedrock_players.json")
+        logger.exception("Failed to write %s", path.name)
 
 
-def _load_stats(path) -> dict:
-    try:
-        return json.loads(path.read_text())
-    except FileNotFoundError:
-        return {}
-    except Exception:
-        logger.exception("Failed to read statistics.json")
-        return {}
-
-
-def _save_stats(path, data: dict) -> None:
-    try:
-        path.write_text(json.dumps(data, indent=2))
-    except Exception:
-        logger.exception("Failed to write statistics.json")
+_load_players = _load_stats = _load_state
+_save_players = _save_stats = _save_state
 
 # `list` response: "There are 2/10 players online:" followed by a names line.
 _RE_LIST_HEADER = re.compile(r'There are (\d+)/\d+ players online:?')
@@ -261,7 +293,7 @@ def read_level_seed(minecraft_dir) -> int:
             continue
         try:
             seed = _seed_from_bytes(path.read_bytes())
-        except OSError as e:
+        except OSError:
             continue
         if seed is not None:
             return seed
@@ -270,18 +302,31 @@ def read_level_seed(minecraft_dir) -> int:
 
 class BedrockBackend(ServerBackend):
     CAPABILITIES = {EVENT_JOIN, EVENT_LEAVE, CAP_PLAYER_RESTORE, CAP_STATS}
+    # is_online() here is itself a `list` capture -- the same question
+    # query_online_players() asks. Callers that want both ask once.
+    ONLINE_PROBE_IS_QUERY = True
     ALLOWLIST_VERB = "allowlist"  # Bedrock's name for Java's "whitelist"
 
     def __init__(self, config):
         super().__init__(config)
         self.players_path = self._data_path("bedrock_players.json")
         self.stats_path = self._data_path("statistics.json")
-        self._mux = detect(config.mux_session)
+        try:
+            self._mux = detect(config.mux_session)
+        except AmbiguousSession as e:
+            raise BackendUnavailable(
+                f"{e}. Set this server's mux.session (e.g. \"<session>:"
+                "<window>\"): the bot types commands into it, so it won't guess.")
         if self._mux is None:
             looked = f" '{config.mux_session}'" if config.mux_session else ""
             raise BackendUnavailable(
                 f"no tmux/screen session{looked} is hosting the Bedrock server. "
-                "Start the server inside byobu/tmux/screen and set MUX_SESSION.")
+                "Start the server inside byobu/tmux/screen and set mux.session.")
+        # The target stays the one found here. Re-detecting from scratch on
+        # every check (as this used to) could move an unpinned server's
+        # commands to a different session mid-run.
+        self._mux_pin = config.mux_session or self._mux.pin
+        self._mux_checked = time.monotonic()
         # The bedrock_pack behavior pack supplies death events, so /deaths and
         # death announcements become available when it's enabled.
         if config.bedrock_script_events:
@@ -289,8 +334,21 @@ class BedrockBackend(ServerBackend):
 
     # --- availability / readiness ---
     def is_available(self, log_warnings: bool = False) -> bool:
-        # Re-detect so a session that died after startup is noticed.
-        self._mux = detect(self.config.mux_session) or self._mux
+        # Re-resolve the pinned target so a session that was recreated after
+        # startup (new screen pid) is picked up -- but not on every call: this
+        # runs before each backup, incremental and command, and each check is
+        # a tmux/screen subprocess.
+        now = time.monotonic()
+        if now - self._mux_checked >= _MUX_RECHECK_SECONDS:
+            self._mux_checked = now
+            try:
+                found = detect(self._mux_pin, quiet=True)
+            except AmbiguousSession:
+                found = None
+            if found is not None and repr(found) != repr(self._mux):
+                logger.info("Bedrock: %s session for commands is now %s",
+                            found.name, found.target)
+            self._mux = found or self._mux
         ok = self._mux is not None
         if not ok and log_warnings:
             logger.warning("Bedrock: no tmux/screen session available for commands")
@@ -331,8 +389,8 @@ class BedrockBackend(ServerBackend):
                 + '"}]}')
 
     def _send_guarded(self, line: str, guard) -> bool:
-        # Hold _capture_lock for the send (the line is already fitted -- that
-        # work stays outside this lock, which every Bedrock server shares), so
+        # Hold this server's capture lock for the send (the line is already
+        # fitted -- that work stays outside the lock), so
         # the echo can't land between a `list` header and its names line
         # (query_online_players) and be read as a player, and so concurrent
         # /say messages are serialised. It is taken BEFORE the lifecycle guard: /say
@@ -341,7 +399,7 @@ class BedrockBackend(ServerBackend):
         # capture (/start, /allowlist, restore); that's safe because the guard
         # here is taken without waiting. (Not inside send_command: _capture_raw
         # calls that while holding this non-reentrant lock.)
-        with _capture_lock:
+        with _capture_lock_for(self):
             return super()._send_guarded(line, guard)
 
     def _capture_raw(self, full_cmd: str, timeout: float = 3.0) -> str:
@@ -353,7 +411,7 @@ class BedrockBackend(ServerBackend):
         AFTER the send counts, so a stopped server yields "" — never a stale
         response replayed from the log's history."""
         log_path = self.config.log_path
-        with _capture_lock:
+        with _capture_lock_for(self):
             try:
                 start = log_path.stat().st_size
             except OSError:
@@ -799,8 +857,8 @@ class BedrockBackend(ServerBackend):
                     label = "full backup" if cur else "full backup (old chain)"
             if ts_str is None:
                 continue
-            sidecar = bedrock_player.read_sidecar(f)
-            if not any(bedrock_player.resolve_from_sidecar(sidecar, i) for i in idents):
+            in_zip = bedrock_player.sidecar_identities(f)
+            if not any(i in in_zip for i in idents):
                 continue
             try:
                 ts_dt = datetime.strptime(ts_str, "%Y%m%d_%H%M%S")

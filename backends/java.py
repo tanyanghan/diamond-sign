@@ -37,7 +37,9 @@ def _neutralize_rcon_alarm() -> None:
     except (ValueError, OSError):
         pass  # not the main thread — send_command's socket timeout is the bound
 
-from utils.backup_utils import RE_FULL, RE_INCR, wait_for_settle
+from utils.backup_utils import (RE_FULL, RE_INCR, atomic_write_json,
+                                quarantine_corrupt, wait_for_settle,
+                                zip_find_entry)
 from utils.config import read_server_properties, get_level_name, backup_exclude_names
 from .base import (
     ServerBackend, EVENT_JOIN, EVENT_LEAVE, EVENT_DEATH, EVENT_ACHIEVEMENT,
@@ -287,9 +289,15 @@ class JavaBackend(ServerBackend):
     # --- server-side queries ---
     def query_online_players(self) -> list[str]:
         resp = self.send_command("list")
-        m = _RE_LIST.match(resp)
+        # Colour codes stripped; searched, not matched at the start: plugins
+        # decorate and prefix the reply.
+        m = _RE_LIST.search(re.sub("\u00a7.", "", resp or ""))
         if not m:
-            return []
+            # NOT "nobody is online": an answer we can't read (a plugin that
+            # rewrites /list) used to mark every player offline and stop the
+            # incremental backups. Callers treat a raise as "unknown".
+            raise RuntimeError(
+                f"unrecognised reply to 'list': {(resp or '').strip()[:120]!r}")
         names_part = m.group(1).strip()
         if not names_part:
             return []
@@ -300,24 +308,43 @@ class JavaBackend(ServerBackend):
         return any(n.lower() == target for n in self.query_online_players())
 
     # --- name registry (player_names.json, keyed by UUID) ---
+    def _read_names(self) -> dict | None:
+        """player_names.json as a dict ({} if absent), or None if it exists
+        but can't be read right now. A file that can't be PARSED is set aside
+        (``.corrupt-<ts>``) rather than left to be overwritten."""
+        try:
+            with open(self.names_path) as f:
+                text = f.read()
+        except FileNotFoundError:
+            return {}
+        except OSError:
+            logger.exception("Failed to read player_names.json")
+            return None
+        try:
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError("not a JSON object")
+            return data
+        except ValueError:
+            moved = quarantine_corrupt(self.names_path)
+            logger.error("player_names.json is not valid JSON; set aside as %s",
+                         moved.name if moved else "(could not be moved)")
+            return {}
+
     def load_names(self) -> dict:
-        if self.names_path.exists():
-            try:
-                with open(self.names_path) as f:
-                    return json.load(f)
-            except Exception:
-                logger.exception("Failed to load player_names.json")
-        return {}
+        return self._read_names() or {}
 
     def register_name(self, player_id: str, name: str) -> bool:
         with _names_lock:
-            data = self.load_names()
+            data = self._read_names()
+            if data is None:
+                # Unreadable: writing {this one name} would replace the lot.
+                return False
             if data.get(player_id) == name:
                 return False
             data[player_id] = name
             try:
-                with open(self.names_path, "w") as f:
-                    json.dump(data, f, indent=2)
+                atomic_write_json(self.names_path, data, indent=2)
             except Exception:
                 logger.exception("Failed to write player_names.json")
             return True
@@ -466,10 +493,7 @@ class JavaBackend(ServerBackend):
                 if ts_str is None:
                     continue
                 try:
-                    with zipfile.ZipFile(f, "r") as zf:
-                        names = zf.namelist()
-                    found_entry = next(
-                        (e for e in candidate_entries if e in names), None)
+                    found_entry = zip_find_entry(f, candidate_entries)
                     if found_entry is None:
                         continue
                 except (zipfile.BadZipFile, OSError):

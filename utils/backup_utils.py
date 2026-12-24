@@ -49,6 +49,7 @@ import gc
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import threading
@@ -255,6 +256,75 @@ def new_chain_id(backup_dir: Path) -> str:
     return chain_id
 
 
+def walk_tree(root_dir: Path, backup_dir: Path | None = None):
+    """``os.walk`` over ``root_dir`` yielding ``(Path(dirpath), filenames)``,
+    without the backup directory if it lives inside ``root_dir``.
+
+    The nesting is worked out once, and the backup directory is pruned from
+    the walk -- not resolved-and-compared at every directory, and not walked
+    only to have each of its (possibly thousands of) entries skipped.
+    """
+    root_dir = Path(root_dir)
+    skip = None
+    if backup_dir is not None:
+        try:
+            root_res = root_dir.resolve()
+            skip = Path(backup_dir).resolve().relative_to(root_res)
+        except (ValueError, OSError):
+            skip = None  # not nested (the normal case): nothing to prune
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        dp = Path(dirpath)
+        if skip is not None and dp.relative_to(root_dir) == skip:
+            dirnames[:] = []
+            continue
+        yield dp, filenames
+
+
+# Files that are already compressed inside: region files hold zlib'd chunks,
+# LevelDB tables snappy/zlib'd blocks, and so on. Deflating them at the
+# default level 6 spends most of a backup's CPU time to gain almost nothing;
+# level 1 still squeezes out their padding at a fraction of the cost.
+_PRECOMPRESSED = frozenset({
+    ".mca", ".mcc", ".ldb", ".jar", ".zip", ".gz", ".png", ".jpg", ".jpeg",
+    ".ogg", ".mcpack", ".mcworld", ".mcaddon",
+})
+
+
+def zip_level(name: str) -> int | None:
+    """``compresslevel`` for adding ``name`` to a backup zip (None: the
+    zipfile default)."""
+    return 1 if os.path.splitext(name)[1].lower() in _PRECOMPRESSED else None
+
+
+# (path, size, mtime_ns, candidates) -> the entry found, or None. Listing a
+# player's versions looks in every backup zip, twice per restore (list, then
+# confirm); a zip never changes once published, so the answer is kept.
+_ZIP_ENTRY_CACHE: dict = {}
+_ZIP_ENTRY_CACHE_MAX = 8192
+
+
+def zip_find_entry(path: Path, candidates: tuple) -> str | None:
+    """The first of ``candidates`` that is an entry of the zip at ``path``,
+    or None. Raises what ``zipfile`` raises for an unreadable zip."""
+    st = path.stat()
+    key = (str(path), st.st_size, st.st_mtime_ns, tuple(candidates))
+    if key in _ZIP_ENTRY_CACHE:
+        return _ZIP_ENTRY_CACHE[key]
+    found = None
+    with zipfile.ZipFile(path, "r") as zf:
+        for entry in candidates:
+            try:
+                zf.getinfo(entry)
+            except KeyError:
+                continue
+            found = entry
+            break
+    if len(_ZIP_ENTRY_CACHE) >= _ZIP_ENTRY_CACHE_MAX:
+        _ZIP_ENTRY_CACHE.clear()
+    _ZIP_ENTRY_CACHE[key] = found
+    return found
+
+
 def build_file_manifest(root_dir: Path, backup_dir: Path | None = None,
                         exclude_names: set | None = None) -> dict:
     """Walk root_dir and return {relative_path: mtime} dict.
@@ -278,17 +348,8 @@ def build_file_manifest(root_dir: Path, backup_dir: Path | None = None,
       be inside the server directory, we don't want to back up backups
     """
     skip = {CHAIN_MARKER_NAME} | META_FILES | (exclude_names or set())
-    backup_dir_resolved = backup_dir.resolve() if backup_dir else None
     files = {}
-    for dirpath, _dirnames, filenames in os.walk(root_dir):
-        dp = Path(dirpath)
-        # Skip the backup directory if it's inside the server directory
-        if backup_dir_resolved:
-            try:
-                dp.resolve().relative_to(backup_dir_resolved)
-                continue
-            except ValueError:
-                pass
+    for dp, filenames in walk_tree(root_dir, backup_dir):
         for fn in filenames:
             if fn in skip:
                 continue
@@ -366,7 +427,14 @@ def run_copy_command(file_path: Path, cmd_template: str, log_fn=None) -> bool | 
         if log_fn:
             log_fn(msg)
 
-    copy_cmd = cmd_template.replace("{file}", str(file_path))
+    # The path is quoted for the shell (a no-op for a plain path), unless the
+    # template already quotes its {file} itself. POSIX only: cmd.exe has no
+    # single-quote quoting.
+    file_arg = str(file_path)
+    if os.name == "posix" and '"{file}"' not in cmd_template \
+            and "'{file}'" not in cmd_template:
+        file_arg = shlex.quote(file_arg)
+    copy_cmd = cmd_template.replace("{file}", file_arg)
     log("Running copy command...")
     try:
         # capture_output=True buffers stdout/stderr FULLY in memory before
@@ -587,14 +655,33 @@ def clean_stale_tmp(backup_dir: Path, prefix: str | None = None,
                 log_fn(f"Removed stale sidecar temp dir {d.name}")
 
 
-def atomic_write_json(path: Path, data) -> None:
+def quarantine_corrupt(path: Path) -> Path | None:
+    """Move a state file that can't be parsed aside (``<name>.corrupt-<ts>``)
+    and return where it went, or None if it couldn't be moved.
+
+    The loaders answer "nothing recorded" for such a file, and the next save
+    then writes a fresh one over it -- which used to turn one damaged file
+    into the permanent loss of everything it held. Set aside, it can still be
+    repaired by hand.
+    """
+    dest = path.with_name(
+        f"{path.name}.corrupt-{datetime.now().strftime('%Y%m%d_%H%M%S')}")
+    try:
+        os.replace(path, dest)
+        return dest
+    except OSError:
+        return None
+
+
+def atomic_write_json(path: Path, data, indent=None) -> None:
     """Write ``data`` as JSON to ``path`` atomically: a failed write (a full
-    disk) leaves the previous file intact instead of a truncated one."""
+    disk) or a crash mid-write leaves the previous file intact instead of a
+    truncated one."""
     import json
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         with open(tmp, "w") as f:
-            json.dump(data, f)
+            json.dump(data, f, indent=indent)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)

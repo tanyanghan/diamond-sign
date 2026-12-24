@@ -2,13 +2,16 @@
 
 These are free functions operating on a given ``Server`` (for the name registry)
 or on a ``(dict, path)`` pair (achievements / deaths), each guarded by its own
-lock. A leaf module — depends only on the stdlib and the shared logger.
+lock. Depends only on the stdlib, the shared logger and the file helpers in
+``utils.backup_utils``.
 """
 
 import json
 import logging
 import threading
 from pathlib import Path
+
+from utils.backup_utils import atomic_write_json, quarantine_corrupt
 
 logger = logging.getLogger("diamondsign")
 
@@ -23,9 +26,16 @@ _names_lock = threading.Lock()
 
 
 def refresh_player_names(server) -> None:
+    # Read the file FIRST, then bring the live dict in line with it. Clearing
+    # it before the read left it empty for the length of a file read + parse,
+    # and a join, leave or death parsed in that window found no player id and
+    # went unrecorded.
+    fresh = server.backend.load_names()
     with _names_lock:
-        server.names.clear()
-        server.names.update(server.backend.load_names())
+        names = server.names
+        for gone in [k for k in list(names) if k not in fresh]:
+            names.pop(gone, None)
+        names.update(fresh)
 
 
 def register_player(server, uuid: str, name: str) -> None:
@@ -40,7 +50,9 @@ def register_player(server, uuid: str, name: str) -> None:
 
 
 def uuid_by_name(player_name: str, names: dict) -> str | None:
-    for uuid, name in names.items():
+    # A snapshot: the log watcher, command handlers and a refresh all touch
+    # this dict from different threads.
+    for uuid, name in list(names.items()):
         if name == player_name:
             return uuid
     return None
@@ -52,23 +64,43 @@ def uuid_by_name(player_name: str, names: dict) -> str | None:
 _achievements_lock = threading.Lock()
 
 
-def load_achievements(path: Path) -> dict:
+def _load_records(path: Path) -> dict:
     if path.exists():
         try:
             with open(path) as f:
-                return json.load(f)
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+            raise ValueError("not a JSON object")
+        except ValueError:
+            moved = quarantine_corrupt(path)
+            logger.exception("Failed to load %s (set aside as %s)", path,
+                             moved.name if moved else "nothing: move failed")
         except Exception:
             logger.exception("Failed to load %s", path)
     return {}
 
 
+def load_achievements(path: Path) -> dict:
+    return _load_records(path)
+
+
 def _save_achievements(achievements: dict, path: Path) -> None:
-    with open(path, "w") as f:
-        json.dump(achievements, f, indent=2)
+    atomic_write_json(path, achievements, indent=2)
+
+
+def save_achievements(achievements: dict, path: Path) -> None:
+    """Write the achievements now (after a batch of ``save=False`` records)."""
+    with _achievements_lock:
+        _save_achievements(achievements, path)
 
 
 def record_achievement(uuid: str, achievement: str, ach_type: str,
-                       timestamp: str, achievements: dict, path: Path) -> bool:
+                       timestamp: str, achievements: dict, path: Path,
+                       save: bool = True) -> bool:
+    """``save=False`` records in memory only: a log scan finds thousands, and
+    rewriting the whole file for each one made the scan quadratic. The caller
+    then writes once with ``save_achievements``."""
     with _achievements_lock:
         entries = achievements.setdefault(uuid, [])
         for e in entries:
@@ -79,7 +111,8 @@ def record_achievement(uuid: str, achievement: str, ach_type: str,
             "type": ach_type,
             "timestamp": timestamp,
         })
-        _save_achievements(achievements, path)
+        if save:
+            _save_achievements(achievements, path)
     return True
 
 
@@ -90,27 +123,28 @@ _deaths_lock = threading.Lock()
 
 
 def load_deaths(path: Path) -> dict:
-    if path.exists():
-        try:
-            with open(path) as f:
-                return json.load(f)
-        except Exception:
-            logger.exception("Failed to load %s", path)
-    return {}
+    return _load_records(path)
 
 
 def _save_deaths(deaths: dict, path: Path) -> None:
-    with open(path, "w") as f:
-        json.dump(deaths, f, indent=2)
+    atomic_write_json(path, deaths, indent=2)
+
+
+def save_deaths(deaths: dict, path: Path) -> None:
+    """Write the deaths now (after a batch of ``save=False`` records)."""
+    with _deaths_lock:
+        _save_deaths(deaths, path)
 
 
 def record_death(uuid: str, message: str, timestamp: str,
-                 deaths: dict, path: Path) -> bool:
+                 deaths: dict, path: Path, save: bool = True) -> bool:
+    """``save=False``: see ``record_achievement``."""
     with _deaths_lock:
         entries = deaths.setdefault(uuid, [])
         for e in entries:
             if e["message"] == message and e["timestamp"] == timestamp:
                 return False
         entries.append({"message": message, "timestamp": timestamp})
-        _save_deaths(deaths, path)
+        if save:
+            _save_deaths(deaths, path)
     return True

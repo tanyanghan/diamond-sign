@@ -7,14 +7,17 @@ signals any ``LogLineWaiter`` registered (before an RCON command) via
 ``expect_line``.
 """
 
+import logging
 import threading
 import time
 
 from watchdog.events import FileSystemEventHandler
 
 from core.logparse import (parse_bedrock_version_line, parse_line,
-                           parse_version_line)
-from utils.config import EDITION_JAVA
+                           parse_version_line, statement_has)
+from utils.config import EDITION_BEDROCK, EDITION_JAVA
+
+logger = logging.getLogger("diamondsign")
 from utils.logtail import split_complete_lines
 
 
@@ -69,6 +72,7 @@ class LogWatcher(FileSystemEventHandler):
         self._path = server.config.log_path
         self._filename = self._path.name  # "latest.log" (Java) or "console.log" (Bedrock)
         self._server = server  # the Server whose log this tails; parse into it
+        self._bedrock = server.config.edition == EDITION_BEDROCK
         self._notify = notify_cb
         self._on_server_start = on_server_start  # called when the server (re)starts
         self._last_start_trigger = 0.0
@@ -128,11 +132,16 @@ class LogWatcher(FileSystemEventHandler):
                 self._waiters.remove(waiter)
 
     def _check_waiters(self, line: str) -> None:
-        """Check a log line against all registered waiters."""
+        """Check a log line against all registered waiters. Only what the
+        SERVER said counts (core.logparse.server_statement): a player typing
+        "Quit correctly" or "Saved the game" into chat must not confirm a
+        shutdown or a save that hasn't happened."""
         with self._waiters_lock:
+            if not self._waiters:
+                return
             triggered = []
             for waiter in self._waiters:
-                if waiter.phrase in line:
+                if statement_has(line, waiter.phrase, self._bedrock):
                     waiter._signal()
                     triggered.append(waiter)
             # Remove triggered waiters
@@ -165,7 +174,8 @@ class LogWatcher(FileSystemEventHandler):
         reconcile's live query doesn't stall log reading."""
         if self._on_server_start is None:
             return
-        if not any(marker in line for marker in self._START_MARKERS):
+        if not any(statement_has(line, marker, self._bedrock)
+                   for marker in self._START_MARKERS):
             return
         now = time.time()
         if now - self._last_start_trigger < self._START_DEBOUNCE:

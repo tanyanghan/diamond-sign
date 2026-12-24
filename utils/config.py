@@ -170,6 +170,27 @@ class AppConfig:
 # ---------------------------------------------------------------------------
 # JSON -> dataclasses
 # ---------------------------------------------------------------------------
+_SCHEDULES = ("daily", "weekly", "monthly")
+
+
+def _int(d: dict, key: str, default: int, zero_is_default: bool = False) -> int:
+    """``d[key]`` as an int; ``default`` when it is absent, null or "".
+
+    ``x or default`` must not be used for settings where 0 means something:
+    it turned ``backup.hour: 0`` (midnight) into 4 and
+    ``restore_warning_seconds: 0`` (no warning) into 15.
+    """
+    v = d.get(key)
+    if v is None or v == "" or (zero_is_default and v == 0):
+        return default
+    if isinstance(v, bool) or isinstance(v, float) and not v.is_integer():
+        raise ValueError(f'"{key}" must be a whole number (got {v!r})')
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        raise ValueError(f'"{key}" must be a whole number (got {v!r})')
+
+
 def _server_from_dict(d: dict) -> ServerConfig:
     # Edition-specific settings are nested under "edition": a tagged object
     # {"type": "java"|"bedrock", ...}. Java carries "rcon"; Bedrock carries
@@ -221,7 +242,7 @@ def _server_from_dict(d: dict) -> ServerConfig:
         minecraft_dir=mc_dir if mc_dir is not None else Path(""),
         backup_dir=backup_dir,
         rcon_host=(rcon.get("host") or "localhost"),
-        rcon_port=int(rcon.get("port") or 25575),
+        rcon_port=_int(rcon, "port", 25575, zero_is_default=True),
         rcon_password=(rcon.get("password") or ""),
         console_log=console_log,
         bedrock_script_events=bool(ed.get("bedrock_script_events", False)),
@@ -229,13 +250,14 @@ def _server_from_dict(d: dict) -> ServerConfig:
         mux_start_cmd=mux_start,
         chat_relay=bool(d.get("chat_relay", False)),
         incremental_enabled=bool(incr.get("enabled", False)),
-        incremental_interval_minutes=int(incr.get("interval_minutes") or 15),
-        backup_hour=int(backup.get("hour") or 4),
+        incremental_interval_minutes=_int(incr, "interval_minutes", 15,
+                                          zero_is_default=True),
+        backup_hour=_int(backup, "hour", 4),
         backup_schedule=(backup.get("schedule") or "daily").lower(),
         backup_copy_cmd=(backup.get("copy_cmd") or "").strip(),
-        keep_full=int(2 if backup.get("keep_full") is None else backup["keep_full"]),
+        keep_full=_int(backup, "keep_full", 2),
         pre_restore_backup=bool(backup.get("pre_restore_backup", False)),
-        restore_warning_seconds=int(backup.get("restore_warning_seconds") or 15),
+        restore_warning_seconds=_int(backup, "restore_warning_seconds", 15),
         updates_enabled=bool(updates.get("enabled", True)),
         server_jar=(ed.get("server_jar") or "server.jar").strip(),
         java_flavor=(ed.get("flavor") or "").strip().lower(),
@@ -397,6 +419,26 @@ def validate_config(app: AppConfig) -> list:
                         "server.properties.")
                 else:
                     seen_rcon[endpoint] = s.name
+            # Unchecked, a bad hour (24, -1) raised inside the scheduler
+            # thread and killed it without a word: no scheduled backups, no
+            # alert. An unknown schedule silently ran daily.
+            if not 0 <= s.backup_hour <= 23:
+                problems.append(f"{slabel}: backup.hour must be 0-23 "
+                                f"(got {s.backup_hour})")
+            if s.backup_schedule not in _SCHEDULES:
+                problems.append(f"{slabel}: backup.schedule must be one of "
+                                f"{list(_SCHEDULES)} (got '{s.backup_schedule}')")
+            if s.incremental_interval_minutes < 1:
+                problems.append(f"{slabel}: backup.incremental.interval_minutes "
+                                "must be 1 or more (got "
+                                f"{s.incremental_interval_minutes})")
+            if s.restore_warning_seconds < 0:
+                problems.append(f"{slabel}: backup.restore_warning_seconds must "
+                                "be 0 (no warning) or more (got "
+                                f"{s.restore_warning_seconds})")
+            if s.edition == EDITION_JAVA and not 1 <= s.rcon_port <= 65535:
+                problems.append(f"{slabel}: edition.rcon.port must be 1-65535 "
+                                f"(got {s.rcon_port})")
             if s.keep_full < 0:
                 problems.append(f"{slabel}: backup.keep_full must be 0 (keep "
                                 f"everything) or more (got {s.keep_full})")
@@ -420,11 +462,48 @@ def validate_config(app: AppConfig) -> list:
                         f"give one a unique \"name\"")
                 else:
                     seen_keys[key] = s.name
+    # The mux session is where the bot TYPES: console commands, `stop`,
+    # Ctrl-C, the start command line. So it has to be unambiguous.
+    servers = list(app.all_servers())
+    seen_mux: dict = {}
+    for s in servers:
+        if s.edition == EDITION_BEDROCK and not s.mux_session and len(servers) > 1:
+            problems.append(
+                f"server '{s.name}': mux.session must be set when more than "
+                "one server is configured -- left blank, the bot has to guess "
+                "which tmux/screen session to type this server's commands into")
+        if s.mux_session:
+            if s.mux_session in seen_mux:
+                problems.append(
+                    f"server '{s.name}': mux.session '{s.mux_session}' is "
+                    f"already used by '{seen_mux[s.mux_session]}' -- each "
+                    "server needs its own window (\"<session>:<window>\")")
+            else:
+                seen_mux[s.mux_session] = s.name
     return problems
 
 
 def _write_doc(path: Path, doc: dict) -> None:
     path.write_text(json.dumps(doc, indent=2) + "\n")
+    try:
+        os.chmod(path, 0o600)  # holds bot tokens and the RCON password
+    except OSError:
+        pass
+
+
+def _warn_if_exposed(path: Path) -> None:
+    """Say so if other users on this machine can read the config: it holds
+    the chat tokens and RCON passwords. (POSIX only; the file isn't changed.)"""
+    if os.name != "posix":
+        return
+    try:
+        mode = path.stat().st_mode
+    except OSError:
+        return
+    if mode & 0o077:
+        print(f"Warning: {path} is readable by other users on this machine "
+              f"and holds tokens/passwords. Run: chmod 600 {path}",
+              file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -502,7 +581,16 @@ def load_config() -> AppConfig:
             doc = json.loads(_CONFIG_PATH.read_text())
         except (OSError, json.JSONDecodeError) as e:
             raise ConfigError(f"Could not read {_CONFIG_PATH}: {e}")
-        app = _app_from_dict(doc)
+        try:
+            if not isinstance(doc, dict):
+                raise ValueError("the top level must be a JSON object")
+            app = _app_from_dict(doc)
+        except (ValueError, TypeError, AttributeError) as e:
+            # A value of the wrong type (a string where an object or a number
+            # belongs): say so, rather than dying with a traceback.
+            raise ConfigError(f"{_CONFIG_PATH} has a setting of the wrong "
+                              f"type: {e}")
+        _warn_if_exposed(_CONFIG_PATH)
     elif _interactive():
         try:
             doc = _wizard_doc()

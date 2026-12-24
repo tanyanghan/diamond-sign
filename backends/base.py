@@ -179,6 +179,10 @@ class ServerBackend(ABC):
         return cap in self.CAPABILITIES
 
     # --- availability / readiness ---
+    # True where is_online() costs a full console query (Bedrock): a caller
+    # about to query the player list anyway should let that answer both.
+    ONLINE_PROBE_IS_QUERY = False
+
     @abstractmethod
     def is_available(self, log_warnings: bool = False) -> bool:
         """Whether the backend is CONFIGURED to issue commands (RCON set up and

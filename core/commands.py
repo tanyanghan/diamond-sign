@@ -10,9 +10,7 @@ admin-claim handler. Auth writes go through ctx.bot.auth_doc.
 import copy
 import gzip
 import html
-import os
 import re
-import tempfile
 import threading
 import time
 from datetime import datetime
@@ -27,7 +25,7 @@ from core.auth import (
 )
 from core.state import (
     refresh_player_names, register_player, uuid_by_name,
-    record_achievement, record_death,
+    record_achievement, record_death, save_achievements, save_deaths,
 )
 from core.presence import reconcile_online
 from core.logparse import (
@@ -68,54 +66,61 @@ def _format_stats(p: dict) -> str:
 RE_GZ_DATE = re.compile(r'(\d{4}-\d{2}-\d{2})-\d+\.log\.gz')
 
 
-def _scan_log_for_achievements(file_path: Path, date_str: str, server) -> int:
+# The scan functions take the log's LINES (any iterable) and record with
+# ``save=False``: a scan finds thousands of records, and writing the whole
+# JSON file for each one made it quadratic. _run_scan saves once at the end.
+
+def _scan_register(server, uuid: str, name: str) -> None:
+    # Only when it's news: register_player reads the names file every call,
+    # and a log has a UUID line for every login.
+    if server.names.get(uuid) != name:
+        register_player(server, uuid, name)
+
+
+def _scan_log_for_achievements(lines, date_str: str, server) -> int:
     count = 0
-    with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            m = RE_UUID.match(line)
-            if m:
-                name, uuid = m.group(1), m.group(2)
-                register_player(server, uuid, name)
-                continue
-            m = RE_ACHIEVEMENT.match(line)
-            if m:
-                time_str, player, ach_type_full, achievement = m.groups()
-                ach_type = ACH_TYPE_MAP[ach_type_full]
-                timestamp = f"{date_str} {time_str}"
-                uuid = uuid_by_name(player, server.names)
-                if uuid:
-                    if record_achievement(uuid, achievement, ach_type,
-                                          timestamp, server.achievements,
-                                          server.achievements_path):
-                        count += 1
-                else:
-                    server.log.warning("Scan: no UUID for player %s, skipping achievement", player)
+    for line in lines:
+        line = line.strip()
+        m = RE_UUID.match(line)
+        if m:
+            _scan_register(server, m.group(2), m.group(1))
+            continue
+        m = RE_ACHIEVEMENT.match(line)
+        if m:
+            time_str, player, ach_type_full, achievement = m.groups()
+            ach_type = ACH_TYPE_MAP[ach_type_full]
+            timestamp = f"{date_str} {time_str}"
+            uuid = uuid_by_name(player, server.names)
+            if uuid:
+                if record_achievement(uuid, achievement, ach_type,
+                                      timestamp, server.achievements,
+                                      server.achievements_path, save=False):
+                    count += 1
+            else:
+                server.log.warning("Scan: no UUID for player %s, skipping achievement", player)
     return count
 
 
-def _scan_log_for_deaths(file_path: Path, date_str: str, server) -> int:
+def _scan_log_for_deaths(lines, date_str: str, server) -> int:
     count = 0
-    with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            m = RE_UUID.match(line)
-            if m:
-                name, uuid = m.group(1), m.group(2)
-                register_player(server, uuid, name)
-                continue
-            m = RE_SERVER_MSG.match(line)
-            if m:
-                time_str, player, msg = m.groups()
-                if any(msg.startswith(p) for p in DEATH_PHRASES):
-                    timestamp = f"{date_str} {time_str}"
-                    uuid = uuid_by_name(player, server.names)
-                    if uuid:
-                        if record_death(uuid, msg, timestamp, server.deaths,
-                                        server.deaths_path):
-                            count += 1
-                    else:
-                        server.log.warning("Scan: no UUID for player %s, skipping death", player)
+    for line in lines:
+        line = line.strip()
+        m = RE_UUID.match(line)
+        if m:
+            _scan_register(server, m.group(2), m.group(1))
+            continue
+        m = RE_SERVER_MSG.match(line)
+        if m:
+            time_str, player, msg = m.groups()
+            if any(msg.startswith(p) for p in DEATH_PHRASES):
+                timestamp = f"{date_str} {time_str}"
+                uuid = uuid_by_name(player, server.names)
+                if uuid:
+                    if record_death(uuid, msg, timestamp, server.deaths,
+                                    server.deaths_path, save=False):
+                        count += 1
+                else:
+                    server.log.warning("Scan: no UUID for player %s, skipping death", player)
     return count
 
 
@@ -146,9 +151,13 @@ def _format_death_summary(deaths: dict, names: dict) -> str:
 
 
 def _scan_logs(scan_fn, server) -> int:
-    """Run ``scan_fn`` over every rotated ``*.log.gz`` (by embedded date) plus the
-    live log, returning the total newly-recorded count. Shared by /scan_deaths
-    and /scan_achievements."""
+    """Run ``scan_fn(lines, date, server)`` over every rotated ``*.log.gz``
+    (by embedded date) plus the live log, returning the total newly-recorded
+    count. Shared by /scan_deaths and /scan_achievements.
+
+    Archives are read straight from the gzip stream, a line at a time: each
+    used to be decompressed whole into memory, written out to a temp file and
+    read back. Nothing is written beside the logs."""
     log_path = server.config.log_path
     logs_dir = log_path.parent
     total = 0
@@ -156,25 +165,15 @@ def _scan_logs(scan_fn, server) -> int:
         m = RE_GZ_DATE.match(gz_path.name)
         if not m:
             continue
-        date_str = m.group(1)
-        # A private temp file, never "<name>.log" beside the archive: that name
-        # can be a real log, which writing then unlinking it would destroy.
-        fd, tmp_name = tempfile.mkstemp(prefix="dsign_scan_", suffix=".log")
-        extracted = Path(tmp_name)
         try:
-            # fdopen first, so the descriptor is closed even if the archive
-            # vanished since the glob (Windows can't unlink an open file).
-            with os.fdopen(fd, "w", encoding="utf-8") as out_f:
-                with gzip.open(gz_path, "rt", encoding="utf-8",
-                               errors="replace") as gz_f:
-                    out_f.write(gz_f.read())
-            total += scan_fn(extracted, date_str, server)
+            with gzip.open(gz_path, "rt", encoding="utf-8",
+                           errors="replace") as lines:
+                total += scan_fn(lines, m.group(1), server)
         except Exception as e:
             server.log.warning("Scan: failed to process %s: %s", gz_path.name, e)
-        finally:
-            extracted.unlink(missing_ok=True)
     if log_path.exists():
-        total += scan_fn(log_path, datetime.now().strftime("%Y-%m-%d"), server)
+        with open(log_path, "r", encoding="utf-8", errors="replace") as lines:
+            total += scan_fn(lines, datetime.now().strftime("%Y-%m-%d"), server)
     return total
 
 
@@ -384,8 +383,8 @@ _msg_last: dict = {}
 _msg_last_lock = threading.Lock()
 
 
-# One log scan per server at a time: _scan_logs unpacks each archive to a
-# fixed path beside it, which two concurrent scans would fight over.
+# One log scan per server at a time (it is long, and records into shared
+# state).
 _scan_locks: dict = {}
 _scan_locks_guard = threading.Lock()
 
@@ -395,21 +394,44 @@ def _scan_lock(server) -> threading.Lock:
         return _scan_locks.setdefault(server.config.key, threading.Lock())
 
 
-def _run_scan(ctx, what: str, scan_fn) -> int | None:
-    """Shared body of /scan_achievements and /scan_deaths: the number of new
-    records, or None if another scan of this server was already running."""
-    lock = _scan_lock(ctx.server)
+def _run_scan(ctx, what: str, scan_fn, save_fn=None, done=None):
+    """Shared body of /scan_achievements and /scan_deaths. Returns the worker
+    thread, or None if another scan of this server was already running.
+
+    The scan runs on its own thread: it reads every archived log, and a chat
+    platform's dispatch pool is a few threads shared by every command.
+    ``save_fn()`` writes what was recorded, once; ``done(total)`` is called
+    after a scan that completed."""
+    server = ctx.server
+    lock = _scan_lock(server)
     if not lock.acquire(blocking=False):
-        ctx.reply(f"A log scan is already running on {ctx.server.config.name}.")
-        return
-    try:
-        refresh_player_names(ctx.server)
-        ctx.reply(f"Scanning log files for {what}s...")
-        total = _scan_logs(scan_fn, ctx.server)
-    finally:
-        lock.release()
-    ctx.reply(f"Scan complete. {total} new {what}(s) recorded.")
-    return total
+        ctx.reply(f"A log scan is already running on {server.config.name}.")
+        return None
+
+    def run():
+        total = None
+        try:
+            refresh_player_names(server)
+            ctx.reply(f"Scanning log files for {what}s...")
+            try:
+                total = _scan_logs(scan_fn, server)
+            finally:
+                # Whatever was recorded before a failure is still saved.
+                if save_fn is not None:
+                    save_fn()
+        except Exception as e:
+            server.log.exception("Scan for %ss failed", what)
+            ctx.reply(f"Scan failed: {e}")
+        finally:
+            lock.release()
+        if total is not None:
+            ctx.reply(f"Scan complete. {total} new {what}(s) recorded.")
+            if done is not None:
+                done(total)
+
+    t = threading.Thread(target=run, daemon=True, name=f"scan-{what}")
+    t.start()
+    return t
 
 
 # ---------------------------------------------------------------------------
@@ -433,10 +455,20 @@ def _status_line(server) -> str:
     slow/last-known one; when online, the server is queried live (reconciling
     the in-memory set) so the count reflects reality, not the last log parse."""
     name = server.config.name
-    if not server.backend.is_online():
-        hint = " Start it with /start." if server.backend.can_restart else ""
-        return f"🔴 {name} is offline.{hint}"
-    online = reconcile_online(server, reason="/online")
+    offline = lambda: (f"🔴 {name} is offline."
+                       + (" Start it with /start."
+                          if server.backend.can_restart else ""))
+    if getattr(server.backend, "ONLINE_PROBE_IS_QUERY", False):
+        # Bedrock: the liveness probe IS a `list` capture, so probing and then
+        # querying asked the console the same thing twice (several seconds
+        # each). One query answers both: no reply means it's down.
+        online = reconcile_online(server, reason="/online")
+        if online is None:
+            return offline()
+    else:
+        if not server.backend.is_online():
+            return offline()
+        online = reconcile_online(server, reason="/online")
     suffix = ""
     if online is None:  # reachable a moment ago but the query failed — last-known
         online = server.get_online_players()
@@ -530,7 +562,26 @@ def register_commands(router, auth: dict) -> None:
                           "authorize it for one (/chats authorize).")
                 return
             servers = [server]
-        reply = "\n".join(_status_line(s) for s in servers)
+        if len(servers) > 1:
+            # Each line is a live query (seconds on Bedrock); ask them all at
+            # once rather than one after another.
+            lines = [None] * len(servers)
+
+            def ask(i, s):
+                try:
+                    lines[i] = _status_line(s)
+                except Exception as e:
+                    s.log.exception("Status query failed")
+                    lines[i] = f"⚠️ {s.config.name}: status query failed ({e})"
+            workers = [threading.Thread(target=ask, args=(i, s), daemon=True)
+                       for i, s in enumerate(servers)]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join()
+            reply = "\n".join(lines)
+        else:
+            reply = "\n".join(_status_line(s) for s in servers)
         ctx.reply(reply)
         ctx.bot.log.info("Online: replied to [%s] — %d server(s)",
                          ctx.sender_label, len(servers))
@@ -661,9 +712,12 @@ def register_commands(router, auth: dict) -> None:
     # --- /scan_achievements ---
     def cmd_scan_achievements(ctx):
         _cmd_log(ctx, "ScanAchievements")
-        total = _run_scan(ctx, "achievement", _scan_log_for_achievements)
-        if total is not None:
-            ctx.bot.log.info("ScanAchievements: %d new achievement(s) found", total)
+        server, log = ctx.server, ctx.bot.log
+        _run_scan(ctx, "achievement", _scan_log_for_achievements,
+                  lambda: save_achievements(server.achievements,
+                                            server.achievements_path),
+                  lambda total: log.info(
+                      "ScanAchievements: %d new achievement(s) found", total))
     router.register("scan_achievements", cmd_scan_achievements,
                     private_only=True, admin_only=True, moderator=True,
                     cap=lambda ctx: ctx.server.backend.supports(EVENT_ACHIEVEMENT),
@@ -727,9 +781,11 @@ def register_commands(router, auth: dict) -> None:
     # --- /scan_deaths ---
     def cmd_scan_deaths(ctx):
         _cmd_log(ctx, "ScanDeaths")
-        total = _run_scan(ctx, "death", _scan_log_for_deaths)
-        if total is not None:
-            ctx.bot.log.info("ScanDeaths: %d new death(s) found", total)
+        server, log = ctx.server, ctx.bot.log
+        _run_scan(ctx, "death", _scan_log_for_deaths,
+                  lambda: save_deaths(server.deaths, server.deaths_path),
+                  lambda total: log.info(
+                      "ScanDeaths: %d new death(s) found", total))
     router.register("scan_deaths", cmd_scan_deaths,
                     private_only=True, admin_only=True, moderator=True,
                     cap=lambda ctx: ctx.server.backend.supports(EVENT_DEATH),

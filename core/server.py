@@ -28,7 +28,7 @@ from utils.backup_utils import (
     atomic_write_json, backup_tmp_path, build_file_manifest, clean_stale_tmp,
     is_full_name,
     finalize_backup_zip, log_mem, new_chain_id, process_rss_mb, prune_lock,
-    run_copy_command, trim_memory,
+    run_copy_command, trim_memory, walk_tree, zip_level,
     wait_for_settle,
 )
 from backends.base import free_space_problem
@@ -219,8 +219,7 @@ class Server:
                   "observed": False}
         record.update(extra)
         try:
-            with open(self.version_path, "w", encoding="utf-8") as f:
-                json.dump(record, f, indent=2)
+            atomic_write_json(self.version_path, record, indent=2)
         except OSError:
             self.log.exception("Failed to write installed_version.json")
 
@@ -299,8 +298,7 @@ class Server:
                   "recorded": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                   "observed": True}
         try:
-            with open(self.version_path, "w", encoding="utf-8") as f:
-                json.dump(record, f, indent=2)
+            atomic_write_json(self.version_path, record, indent=2)
             self.log.info("Detected server version: %s %s%s",
                           record["software"], record["mc_version"],
                           f" build {record['build']}" if record["build"] else "")
@@ -480,7 +478,7 @@ class Server:
 
     def save_player_state(self, hashes: dict) -> None:
         try:
-            self.player_state_path.write_text(json.dumps(hashes))
+            atomic_write_json(self.player_state_path, hashes)
         except Exception:
             self.log.exception("Failed to write bedrock_player_state.json")
 
@@ -683,7 +681,6 @@ class Server:
         # crash mid-write leaves invisible debris, never a bad .zip.
         tmp_path = backup_tmp_path(final_path)
         player_hashes = None
-        backup_dir_resolved = backup_dir.resolve()
 
         try:
             # Step 2: Get the consistent file set to copy. Java returns None (copy
@@ -724,14 +721,9 @@ class Server:
 
             status(f"Zipping {mc_dir} ...")
             with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                for dirpath, _dirnames, filenames in os.walk(mc_dir):
-                    dp = Path(dirpath)
-                    # Skip the backup directory if it's inside the server dir
-                    try:
-                        dp.resolve().relative_to(backup_dir_resolved)
-                        continue
-                    except ValueError:
-                        pass
+                # (walk_tree leaves out the backup directory if it's inside
+                # the server dir.)
+                for dp, filenames in walk_tree(mc_dir, backup_dir):
                     for fn in filenames:
                         # Chain marker, backup-format entries (META_FILES — the
                         # sidecar/meta/deletions the bot writes into the zip
@@ -773,10 +765,9 @@ class Server:
             if not offline:
                 self.backend.end_save(status)
 
-        # Step 4: Copy off-server if configured (e.g., rsync to NAS/cloud)
-        self._report_copy(run_copy_command(final_path, self.config.backup_copy_cmd,
-                                           log_fn=status), final_path)
-        log_mem("full:copied", status)
+        # Step 4: Copy off-server if configured (e.g., rsync to NAS/cloud).
+        # Started here, finished in the background: see _copy_off_server.
+        _copy_off_server(self, final_path, status)
 
         # Step 5: Start a new incremental chain
         # Every full backup starts a fresh chain. The manifest records the mtime
@@ -1031,17 +1022,12 @@ class Server:
             # of in-progress playtime (no-op on Java).
             self.backend.checkpoint_open_sessions()
 
-            # Copy off-server if configured
-            self._report_copy(run_copy_command(
-                zip_path, self.config.backup_copy_cmd,
-                log_fn=lambda msg: self.log.info("Incremental backup: %s", msg)),
-                zip_path)
-            # Single extra checkpoint (not one per phase, unlike the full-
-            # backup path): this runs every 5 min, so more granularity here
-            # would multiply production log volume for comparatively small
-            # per-call zips. Tests the same run_copy_command hypothesis on
-            # the hot path; enable DIAMONDSIGN_MEMTRACE for finer detail.
-            log_mem("incr:copied", inc_log)
+            # Copy off-server if configured (in the background, outside
+            # backup_lock: see _copy_off_server).
+            _copy_off_server(
+                self, zip_path,
+                lambda msg: self.log.info("Incremental backup: %s", msg))
+            log_mem("incr:done", inc_log)
 
             return str(zip_path)
 
@@ -1462,6 +1448,37 @@ class Server:
 
 
 
+# One off-server copy at a time, across all servers.
+_copy_lock = threading.Lock()
+
+
+def _copy_off_server(server, path: Path, log_fn) -> None:
+    """Run ``backup.copy_cmd`` for a published backup, in the background.
+
+    Callers hold ``backup_lock``, and the copy can take minutes (it is allowed
+    ten): run inline, an upload of a full backup made every incremental due in
+    that time skip, and held up whatever was waiting on the backup (a restore,
+    an update). The zip is already published and verified, so nothing that
+    follows depends on the copy. Copies are serialised (``_copy_lock``) so two
+    never upload at once; the outcome is reported exactly as before
+    (``report("copy", ...)``).
+    """
+    cmd = server.config.backup_copy_cmd
+    if not cmd:
+        return
+
+    def work():
+        try:
+            with _copy_lock:
+                ok = run_copy_command(path, cmd, log_fn=log_fn)
+            server._report_copy(ok, path)
+        except Exception:
+            server.log.exception("Off-server copy of %s failed", path.name)
+            server._report_copy(False, path)
+
+    threading.Thread(target=work, daemon=True, name="backup-copy").start()
+
+
 def _add_world_file_to_zip(zf, fp: Path, rel: str, ready_map: dict | None) -> None:
     """Add ``fp`` to the zip under ``rel``, honouring an optional snapshot map.
 
@@ -1481,11 +1498,14 @@ def _add_world_file_to_zip(zf, fp: Path, rel: str, ready_map: dict | None) -> No
             zi = zipfile.ZipInfo.from_file(fp, rel)
             zi.compress_type = zipfile.ZIP_DEFLATED
             with open(fp, "rb") as src:
-                zf.writestr(zi, src.read(ready_map[rel]))
+                zf.writestr(zi, src.read(ready_map[rel]),
+                            compresslevel=zip_level(rel))
             return
         if "/db/" in rel:
             return
-    zf.write(fp, rel)
+    # Already-compressed formats (region files, LevelDB tables, jars) get the
+    # cheapest deflate level: see utils.backup_utils.zip_level.
+    zf.write(fp, rel, compresslevel=zip_level(rel))
 
 
 # ---------------------------------------------------------------------------

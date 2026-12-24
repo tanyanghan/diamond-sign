@@ -22,13 +22,13 @@ import logging
 import os
 import shutil
 import stat
-import tempfile
 import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
 
 from .backup_utils import (
+    walk_tree, zip_level,
     CHAIN_MARKER_NAME, META_FILES, RE_FULL, RE_INCR,
     atomic_write_json, backup_tmp_path, build_file_manifest, finalize_backup_zip,
     is_full_name,
@@ -521,8 +521,8 @@ def check_disk_space(chain: dict, point_idx: int, target_dir: Path,
     """Abort (raise PreflightError) if the restore can't fit on disk.
 
     The restore writes the uncompressed world into ``target_dir`` and — when
-    establishing a chain from an incremental point — an uncompressed staging
-    tree plus the merged zip under ``backup_dir``. Requirements on the same
+    establishing a chain from an incremental point — the merged zip under
+    ``backup_dir``. Requirements on the same
     filesystem (st_dev) are summed. Estimates are upper bounds (overwrites
     across incrementals shrink the real footprint) and the check runs before
     the wipe frees the old world's space, so it is conservative in the safe
@@ -530,8 +530,10 @@ def check_disk_space(chain: dict, point_idx: int, target_dir: Path,
     quotas — a quota can still fail a restore this check passed.
     """
     world_bytes, merge_bytes = estimate_restore_bytes(chain, point_idx)
-    # Staging tree + merged zip (zip ≤ tree; deflate only shrinks).
-    staging = merge_bytes * 2 if (point_idx >= 0 and establish_chain) else 0
+    # The merged zip (≤ the uncompressed changed files; deflate only
+    # shrinks). It is zipped straight from the restored world: there is no
+    # uncompressed staging tree to budget for any more.
+    staging = merge_bytes if (point_idx >= 0 and establish_chain) else 0
 
     def existing(path: Path) -> Path:
         # The target dir may not exist yet (restore into a fresh directory
@@ -543,7 +545,7 @@ def check_disk_space(chain: dict, point_idx: int, target_dir: Path,
 
     need = {}  # st_dev -> [bytes, [labels]]
     for path, size, label in ((target_dir, world_bytes, "world"),
-                              (backup_dir, staging, "merge staging")):
+                              (backup_dir, staging, "merged backup")):
         if size <= 0:
             continue
         path = existing(path)
@@ -563,9 +565,97 @@ def check_disk_space(chain: dict, point_idx: int, target_dir: Path,
         f"staging ~{format_size(staging)})")
 
 
-def _tree_bytes(root: Path) -> int:
-    """Total bytes of all files under ``root`` (the merge staging tree)."""
-    return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+def _safe_rel(name) -> str | None:
+    """``name`` (a zip entry, or a path from ``_deletions.json``) as a clean
+    relative posix path, or None if it could land outside the directory it is
+    applied to: absolute, drive-qualified, or with a ``..`` component.
+
+    The bot only ever writes plain relative paths, so None means the backup
+    was not written by it, or was altered since (zips come back from off-server
+    storage). ``zipfile.extract`` sanitises names itself; the incremental
+    apply writes and deletes by path, so it has to check.
+    """
+    if not isinstance(name, str) or not name or "\x00" in name:
+        return None
+    norm = name.replace("\\", "/")
+    if norm.startswith("/") or (len(norm) > 1 and norm[1] == ":"):
+        return None
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        return None
+    return "/".join(parts)
+
+
+def _plan_incrementals(incrementals: list, backup_dir: Path,
+                       target_dir: Path) -> tuple:
+    """Read each incremental's entry list and deletions (no file data) and
+    work out the NET result of applying them in order.
+
+    Returns ``(writes, deletions)``: ``writes[i]`` is the list of
+    ``(entry name, relative path)`` to extract from incremental ``i`` — only
+    paths that no later incremental overwrites or deletes — and ``deletions``
+    the paths that end up deleted, in first-seen order. Within one incremental
+    its files are written before its deletions apply, as they always were.
+
+    Raises ``PreflightError`` for a path that would escape the world
+    directory, or a deletion aimed at the backups themselves.
+    """
+    # Where the backup dir sits inside the world dir, if it does (deletions
+    # must never reach into it).
+    nested = None
+    if backup_dir is not None:
+        try:
+            nested = Path(backup_dir).resolve().relative_to(
+                Path(target_dir).resolve()).as_posix()
+        except (ValueError, OSError):
+            nested = None
+
+    last: dict = {}        # rel path -> (incremental index, "w" | "d")
+    entry_of: dict = {}    # (incremental index, rel path) -> zip entry name
+    order: list = []       # deleted paths, first-seen order
+    for i, incr in enumerate(incrementals):
+        zname = incr["path"].name
+        with zipfile.ZipFile(incr["path"], "r") as zf:
+            names = zf.namelist()
+            for name in names:
+                if name in META_FILES or name.endswith("/"):
+                    continue
+                rel = _safe_rel(name)
+                if rel is None:
+                    raise PreflightError(
+                        f"{zname} holds an entry with an unsafe path "
+                        f"({name!r}) — not a backup this bot wrote, or it "
+                        "was altered. World untouched.")
+                last[rel] = (i, "w")
+                entry_of[(i, rel)] = name
+            dels = (json.loads(zf.read("_deletions.json"))
+                    if "_deletions.json" in names else [])
+        if not isinstance(dels, list):
+            raise PreflightError(f"{zname}: _deletions.json is not a list. "
+                                 "World untouched.")
+        for raw in dels:
+            rel = _safe_rel(raw)
+            if rel is None or (nested is not None and (
+                    rel == nested or rel.startswith(nested + "/"))):
+                raise PreflightError(
+                    f"{zname} asks to delete an unsafe path ({raw!r}) — not "
+                    "a backup this bot wrote, or it was altered. World "
+                    "untouched.")
+            if rel not in last or last[rel][1] != "d":
+                order.append(rel)
+            last[rel] = (i, "d")
+
+    writes: list = [[] for _ in incrementals]
+    for rel, (i, kind) in last.items():
+        if kind == "w":
+            writes[i].append((entry_of[(i, rel)], rel))
+    seen: set = set()
+    deletions = []
+    for rel in order:
+        if last[rel][1] == "d" and rel not in seen:
+            seen.add(rel)
+            deletions.append(rel)
+    return writes, deletions
 
 
 def _world_walk(target_dir: Path, backup_dir: Path, exclude_names):
@@ -574,15 +664,7 @@ def _world_walk(target_dir: Path, backup_dir: Path, exclude_names):
     excludes, and the backup_dir subtree if it lives inside the world dir.
     Mirrors the skip set of ``build_file_manifest``/``run_backup``."""
     skip = {CHAIN_MARKER_NAME} | META_FILES | set(exclude_names or ())
-    backup_resolved = backup_dir.resolve() if backup_dir else None
-    for dirpath, _dirnames, filenames in os.walk(target_dir):
-        dp = Path(dirpath)
-        if backup_resolved is not None:
-            try:
-                dp.resolve().relative_to(backup_resolved)
-                continue
-            except ValueError:
-                pass
+    for dp, filenames in walk_tree(target_dir, backup_dir):
         for fn in filenames:
             if fn in skip:
                 continue
@@ -623,7 +705,7 @@ def _write_full_of_restored(target_dir: Path, backup_dir: Path, server: str,
     with zipfile.ZipFile(full_tmp, "w", zipfile.ZIP_DEFLATED) as zf:
         for fp in _world_walk(target_dir, backup_dir, exclude_names):
             rel = str(fp.relative_to(target_dir)).replace("\\", "/")
-            zf.write(fp, rel)
+            zf.write(fp, rel, compresslevel=zip_level(fp.name))
         try:
             sidecar = _restored_world_sidecar(target_dir, backup_dir)
             if sidecar is not None:
@@ -851,6 +933,12 @@ def restore_chain(chain: dict, point_idx: int, target_dir: Path, *,
         return {"full": full_zip.name, "incrementals": incr_summary,
                 "chain_id": None, "merged": None, "files": full_n}
 
+    # Plan the incrementals BEFORE anything is wiped: read every entry list
+    # and deletion list, reject paths that would leave the world directory,
+    # and work out which copy of each file is the one that survives.
+    writes, net_deletions = _plan_incrementals(incrementals, backup_dir,
+                                               target_dir)
+
     target_dir.mkdir(parents=True, exist_ok=True)
     if wipe and any(target_dir.iterdir()):
         _wipe_target(target_dir, set(preserve_names), backup_dir, log)
@@ -867,148 +955,124 @@ def restore_chain(chain: dict, point_idx: int, target_dir: Path, *,
             extracted = zf.extract(info, target_dir)
             _apply_zip_mode(info, Path(extracted))
 
-    # Step 2: apply incrementals in order. When establishing a chain, also
-    # accumulate changed files in a temp tree to build one merged incremental.
-    # The tree holds every distinct changed file across ALL applied
-    # incrementals uncompressed — multi-GB for a long chain — so it lives
-    # under backup_dir (big disk, already excluded from backups/manifest),
-    # NOT the system tmp dir: /tmp is a small tmpfs on typical hosts and a
-    # long chain overflowed it in the wild.
-    tmp = (Path(tempfile.mkdtemp(prefix=".restore_merge_", dir=str(backup_dir)))
-           if (incrementals and establish_chain) else None)
-    merged_deletions: list = []
-    re_added: set = set()
-    try:
-        total = len(incrementals)
-        report_step = max(1, (total + 9) // 10)  # ceil(total/10)
-        for i, incr in enumerate(incrementals, 1):
-            # Per-file detail goes to the bot log only (it's the forensic
-            # trail that identified a corrupt zip in the wild); the chat sees
-            # ~10% milestones — one message per zip flooded Telegram/Slack on
-            # long chains.
-            logger.info("Applying incremental %s (%d/%d)",
-                        incr["path"].name, i, total)
-            if i == 1 or i == total or i % report_step == 0:
-                log(f"Applying incremental {i} of {total} ...")
-            with zipfile.ZipFile(incr["path"], "r") as zf:
-                dest_roots = (target_dir, tmp) if tmp is not None else (target_dir,)
-                for name in zf.namelist():
-                    if name in META_FILES:
-                        continue
-                    info = zf.getinfo(name)
-                    for dest_root in dest_roots:
-                        dest = dest_root / name
-                        dest.parent.mkdir(parents=True, exist_ok=True)
-                        with zf.open(name) as src, open(dest, "wb") as dst:
-                            shutil.copyfileobj(src, dst)
-                        _apply_zip_mode(info, dest)
-                    if tmp is not None:
-                        re_added.add(name)
-                if "_deletions.json" in zf.namelist():
-                    for rel_path in json.loads(zf.read("_deletions.json")):
-                        if tmp is not None:
-                            merged_deletions.append(rel_path)
-                            re_added.discard(rel_path)
-                        # Remove from the restored world AND the merge staging
-                        # tree. Staging must mirror the NET state: a deleted
-                        # file's content left in the tree rides into the merged
-                        # zip as dead weight — on Bedrock (LevelDB renames
-                        # everything on compaction) that once compounded
-                        # hundreds of 10-15 MB incrementals into a 1.6 GB
-                        # merged zip for a ~100 MB world. A file deleted then
-                        # re-added later is rewritten into staging by the later
-                        # incremental, so only genuinely-dead content is lost.
-                        roots = ((target_dir, tmp) if tmp is not None
-                                 else (target_dir,))
-                        for root in roots:
-                            del_path = root / rel_path
-                            if del_path.exists():
-                                del_path.unlink()
-                                parent = del_path.parent
-                                while parent != root and not any(parent.iterdir()):
-                                    parent.rmdir()
-                                    parent = parent.parent
+    # Step 2: apply the incrementals' NET effect. Each surviving file is
+    # decompressed exactly once, from the newest incremental that holds it —
+    # a region file rewritten by fifty incrementals used to be decompressed
+    # and written fifty times (and each a second time into a merge staging
+    # tree, which no longer exists: the merged zip in step 3 is built from the
+    # restored files themselves).
+    total = len(incrementals)
+    report_step = max(1, (total + 9) // 10)  # ceil(total/10)
+    for i, incr in enumerate(incrementals, 1):
+        # Per-file detail goes to the bot log only (it's the forensic
+        # trail that identified a corrupt zip in the wild); the chat sees
+        # ~10% milestones — one message per zip flooded Telegram/Slack on
+        # long chains.
+        todo = writes[i - 1]
+        logger.info("Applying incremental %s (%d/%d): %d file(s)",
+                    incr["path"].name, i, total, len(todo))
+        if i == 1 or i == total or i % report_step == 0:
+            log(f"Applying incremental {i} of {total} ...")
+        if not todo:
+            continue
+        with zipfile.ZipFile(incr["path"], "r") as zf:
+            for name, rel in todo:
+                info = zf.getinfo(name)
+                dest = target_dir / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info) as src, open(dest, "wb") as dst:
+                    shutil.copyfileobj(src, dst, 1024 * 1024)
+                _apply_zip_mode(info, dest)
 
-        if not establish_chain:
-            log(f"Restored {full_zip.name} + {len(incrementals)} incremental(s) "
-                f"(files only; no chain established)")
-            return {"full": full_zip.name,
-                    "incrementals": [i["path"].name for i in incrementals],
-                    "chain_id": None, "merged": None, "files": None}
+    # Files that end up deleted (they can only be here from the full).
+    for rel in net_deletions:
+        del_path = target_dir / rel
+        if del_path.is_file() or del_path.is_symlink():
+            del_path.unlink()
+            parent = del_path.parent
+            while parent != target_dir and not any(parent.iterdir()):
+                parent.rmdir()
+                parent = parent.parent
 
-        # Step 3: establish a fresh chain so the bot can resume incrementals.
-        # The new chain's base artifact is EITHER a merged incremental (riding
-        # on the old full) or a brand-new full backup of the restored world —
-        # whichever is smaller. The merged form exists to keep future restores
-        # small (Java: ~100 MB merged vs a 3.5 GB full), but on Bedrock LevelDB
-        # renames every file within days, so the trimmed merge converges to the
-        # whole world and a restore through it does strictly more work than one
-        # fresh full. Decided by measured size, not edition, so it adapts.
-        chain_id = new_chain_id(backup_dir)
-        merged_name = new_full_name = None
-        base_full_name = full_zip.name
-        if tmp is not None:
-            restore_ts = incrementals[point_idx]["timestamp"]
-            staging_bytes = _tree_bytes(tmp)
-            world_bytes = _world_bytes(target_dir, backup_dir, exclude_names)
-            if staging_bytes >= 0.5 * world_bytes:
-                # Merged would save less than half a full while forcing a
-                # two-zip restore: re-base the chain on a fresh full instead.
-                log(f"Merged incremental would be ~{format_size(staging_bytes)} "
-                    f"vs ~{format_size(world_bytes)} world — re-basing on a "
-                    "new full backup instead")
-                new_full_name = _write_full_of_restored(
-                    target_dir, backup_dir, chain["full"]["server"],
-                    restore_ts, exclude_names, log)
-                base_full_name = new_full_name
-                run_copy_command(backup_dir / new_full_name, copy_cmd,
-                                 log_fn=log_fn)
-            else:
-                final_deletions = [p for p in merged_deletions
-                                   if p not in re_added]
-                merged_name = (f"{chain['full']['server']}_incr_{chain_id}_"
-                               f"{restore_ts}.zip")
-                merged_path = backup_dir / merged_name
-                merged_tmp = backup_tmp_path(merged_path)
-                log(f"Creating merged incremental {merged_name} ...")
-                with zipfile.ZipFile(merged_tmp, "w", zipfile.ZIP_DEFLATED) as zf:
-                    for dirpath, _dirnames, filenames in os.walk(tmp):
-                        dp = Path(dirpath)
-                        for fn in filenames:
-                            fp = dp / fn
-                            rel = str(fp.relative_to(tmp)).replace("\\", "/")
-                            zf.write(fp, rel)
-                    if final_deletions:
-                        zf.writestr("_deletions.json",
-                                    json.dumps(final_deletions, indent=2))
-                    zf.writestr("_meta.json", json.dumps({
-                        "chain_id": chain_id, "base_full": full_zip.name}))
-                merged_path = finalize_backup_zip(merged_tmp, merged_path,
-                                                  log_fn=log)
-                merged_name = merged_path.name
-                run_copy_command(merged_path, copy_cmd, log_fn=log_fn)
+    # What a merged incremental would hold: every file an incremental
+    # contributed, as it now stands in the restored world.
+    merged_files = sorted(rel for todo in writes for _name, rel in todo)
+    tmp = merged_files if (incrementals and establish_chain) else None
 
-        # Chain marker in the world dir.
-        marker_root = marker_dir or target_dir
-        try:
-            (marker_root / CHAIN_MARKER_NAME).write_text(chain_id)
-        except OSError:
-            log("Warning: could not write chain marker")
-
-        # Rebuild the manifest so the next incremental diffs against this state.
-        files = build_file_manifest(target_dir, backup_dir, exclude_names)
-        if manifest_path is not None:
-            # Atomic: a restore on a nearly full disk must not leave a
-            # half-written manifest (retention would pause on it).
-            atomic_write_json(manifest_path,
-                              {"chain_id": chain_id, "base_full": base_full_name,
-                               "files": files})
-        log(f"New chain {chain_id} established ({len(files)} files, "
-            f"base {base_full_name})")
+    if not establish_chain:
+        log(f"Restored {full_zip.name} + {len(incrementals)} incremental(s) "
+            f"(files only; no chain established)")
         return {"full": full_zip.name,
                 "incrementals": [i["path"].name for i in incrementals],
-                "chain_id": chain_id, "merged": merged_name,
-                "new_full": new_full_name, "files": len(files)}
-    finally:
-        if tmp is not None:
-            shutil.rmtree(tmp, ignore_errors=True)
+                "chain_id": None, "merged": None, "files": None}
+
+    # Step 3: establish a fresh chain so the bot can resume incrementals.
+    # The new chain's base artifact is EITHER a merged incremental (riding
+    # on the old full) or a brand-new full backup of the restored world —
+    # whichever is smaller. The merged form exists to keep future restores
+    # small (Java: ~100 MB merged vs a 3.5 GB full), but on Bedrock LevelDB
+    # renames every file within days, so the trimmed merge converges to the
+    # whole world and a restore through it does strictly more work than one
+    # fresh full. Decided by measured size, not edition, so it adapts.
+    chain_id = new_chain_id(backup_dir)
+    merged_name = new_full_name = None
+    base_full_name = full_zip.name
+    if tmp is not None:
+        restore_ts = incrementals[point_idx]["timestamp"]
+        staging_bytes = sum((target_dir / rel).stat().st_size
+                            for rel in merged_files)
+        world_bytes = _world_bytes(target_dir, backup_dir, exclude_names)
+        if staging_bytes >= 0.5 * world_bytes:
+            # Merged would save less than half a full while forcing a
+            # two-zip restore: re-base the chain on a fresh full instead.
+            log(f"Merged incremental would be ~{format_size(staging_bytes)} "
+                f"vs ~{format_size(world_bytes)} world — re-basing on a "
+                "new full backup instead")
+            new_full_name = _write_full_of_restored(
+                target_dir, backup_dir, chain["full"]["server"],
+                restore_ts, exclude_names, log)
+            base_full_name = new_full_name
+            run_copy_command(backup_dir / new_full_name, copy_cmd,
+                             log_fn=log_fn)
+        else:
+            final_deletions = net_deletions
+            merged_name = (f"{chain['full']['server']}_incr_{chain_id}_"
+                           f"{restore_ts}.zip")
+            merged_path = backup_dir / merged_name
+            merged_tmp = backup_tmp_path(merged_path)
+            log(f"Creating merged incremental {merged_name} ...")
+            with zipfile.ZipFile(merged_tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+                for rel in merged_files:
+                    zf.write(target_dir / rel, rel,
+                             compresslevel=zip_level(rel))
+                if final_deletions:
+                    zf.writestr("_deletions.json",
+                                json.dumps(final_deletions, indent=2))
+                zf.writestr("_meta.json", json.dumps({
+                    "chain_id": chain_id, "base_full": full_zip.name}))
+            merged_path = finalize_backup_zip(merged_tmp, merged_path,
+                                              log_fn=log)
+            merged_name = merged_path.name
+            run_copy_command(merged_path, copy_cmd, log_fn=log_fn)
+
+    # Chain marker in the world dir.
+    marker_root = marker_dir or target_dir
+    try:
+        (marker_root / CHAIN_MARKER_NAME).write_text(chain_id)
+    except OSError:
+        log("Warning: could not write chain marker")
+
+    # Rebuild the manifest so the next incremental diffs against this state.
+    files = build_file_manifest(target_dir, backup_dir, exclude_names)
+    if manifest_path is not None:
+        # Atomic: a restore on a nearly full disk must not leave a
+        # half-written manifest (retention would pause on it).
+        atomic_write_json(manifest_path,
+                          {"chain_id": chain_id, "base_full": base_full_name,
+                           "files": files})
+    log(f"New chain {chain_id} established ({len(files)} files, "
+        f"base {base_full_name})")
+    return {"full": full_zip.name,
+            "incrementals": [i["path"].name for i in incrementals],
+            "chain_id": chain_id, "merged": merged_name,
+            "new_full": new_full_name, "files": len(files)}

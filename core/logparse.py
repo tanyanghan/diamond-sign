@@ -56,10 +56,71 @@ RE_SERVER_MSG = re.compile(r'^\[([\d:]+)\] \[Server thread/INFO\]: ' + _SYS + r'
 # Order matters: Paper prints BOTH lines, its own after the vanilla one, so the
 # Paper match must win. The vanilla line alone cannot identify the flavour —
 # Fabric and Paper both print it.
+#
+# Both are ANCHORED to the start of what the server said (after the optional
+# log prefix), and matched with .match(): searched anywhere in the line, a
+# player could type either banner into chat -- or name an item after one, which
+# a death message then prints -- and have it recorded as the installed version.
+_JAVA_LOG_PREFIX = r'(?:\[[^\]]*\](?: \[[^\]]*\])?: )?(?:System chat: )?'
 RE_PAPER_VERSION = re.compile(
-    r'This server is running (\w+) version ([\d.]+)-(\d+)-\S+')
+    r'^' + _JAVA_LOG_PREFIX
+    + r'This server is running (\w+) version ([\d.]+)-(\d+)-\S+')
 RE_VANILLA_VERSION = re.compile(
-    r'Starting minecraft server version (\S+)')
+    r'^' + _JAVA_LOG_PREFIX + r'Starting minecraft server version (\S+)')
+
+
+# --- what the SERVER said on a line (as opposed to a player) -----------------
+# Confirmation waiters ("Saved the game", "Quit correctly"), the server-start
+# markers and the version banner are all found by looking for a phrase in the
+# log. The log also carries text players choose: chat, /me, /say, and on
+# Bedrock the behavior pack's chat marker. server_statement() returns the
+# server's own message on a line, or None for a line a player wrote, so those
+# phrases are only ever looked for in the former.
+_RE_JAVA_PREFIX = re.compile(r'^\[[^\]]*\](?: \[[^\]]*\])?: ')
+# "System chat: " (Paper 26.3+), "[Not Secure] ", then a command-feedback
+# wrapper such as "[Rcon: Saved the game]" -- but not "[Steve] hi" (/say).
+_RE_JAVA_WRAP = re.compile(
+    r'^(?:System chat: )?(?:\[Not Secure\] )?(?:\[[^\]:<>]+: )?')
+_RE_BEDROCK_PREFIX = re.compile(r'^\[[^\]]*\]\s*')
+
+
+def server_statement(line: str, bedrock: bool) -> str | None:
+    """The server's own message on ``line``, or None if a player wrote it (or
+    the line has no recognisable shape).
+
+    Java: the text after the log prefix and any command-feedback wrapper.
+    Chat (``<Steve> ...``), ``/me`` (``* Steve ...``) and ``/say``
+    (``[Steve] ...``) begin with the player's marker, so a caller matching a
+    phrase at the START of the result can't be fooled by them -- nor by an
+    item name inside a death message, which is never at the start.
+
+    Bedrock: everything after the ``[ts LEVEL]`` prefix. BDS prints no player
+    text itself; the only player-chosen text is in the behavior pack's
+    ``DIAMONDSIGN {json}`` marker lines, which return None.
+    """
+    line = line.strip()
+    if bedrock:
+        if _BEDROCK_MARKER in line:
+            return None
+        body = _RE_BEDROCK_PREFIX.sub("", line)
+        # "Player connected: <gamertag>, ..." and its siblings carry a name
+        # the player chose; nothing waited for is on such a line.
+        return None if body.startswith("Player ") else body
+    m = _RE_JAVA_PREFIX.match(line)
+    if not m:
+        return None
+    body = line[m.end():]
+    return body[_RE_JAVA_WRAP.match(body).end():]
+
+
+def statement_has(line: str, phrase: str, bedrock: bool) -> bool:
+    """Whether the server itself said ``phrase`` on ``line``: at the start of
+    its message on Java, anywhere in it on Bedrock (whose own lines carry no
+    player text, and whose confirmations aren't all at the start)."""
+    body = server_statement(line, bedrock)
+    if body is None:
+        return False
+    return phrase in body if bedrock else body.startswith(phrase)
 
 
 # The `version` console command, which BOTH Java flavours answer -- and in
@@ -90,8 +151,10 @@ def parse_version_command(text: str) -> dict | None:
     structured vanilla block read, so a Paper server is never mislabelled.
     """
     best = None
+    # RCON replies can carry colour codes and indentation ahead of the text.
+    text = re.sub("\u00a7.", "", text)
     for line in text.splitlines():
-        parsed = parse_version_line(line)
+        parsed = parse_version_line(line.strip())
         if parsed:
             best = parsed
             if parsed.get("build") is not None:
@@ -138,13 +201,13 @@ def parse_version_line(line: str) -> dict | None:
     Returns ``{"source", "mc_version", "build", "software"}``. ``build`` is
     the Paper build number, or None for vanilla-style lines.
     """
-    m = RE_PAPER_VERSION.search(line)
+    m = RE_PAPER_VERSION.match(line)
     if m:
         software, mc_version, build = m.group(1), m.group(2), m.group(3)
         return {"source": "paper" if software.lower() == "paper" else "vanilla",
                 "software": software, "mc_version": mc_version,
                 "build": int(build)}
-    m = RE_VANILLA_VERSION.search(line)
+    m = RE_VANILLA_VERSION.match(line)
     if m:
         return {"source": "vanilla", "software": "Vanilla",
                 "mc_version": m.group(1), "build": None}
@@ -363,6 +426,30 @@ def _parse_line_bedrock(line: str, server) -> tuple:
     is the registry key (Bedrock has no per-player UUID file).
     """
     line = line.strip()
+    # Behavior-pack marker lines FIRST, and nothing else is read out of them:
+    # their chat text is whatever a player typed, and "Player connected: X,
+    # xuid: 1" typed into chat used to be taken for a real connect line --
+    # renaming registry entries and announcing a join that never happened.
+    idx = line.find(_BEDROCK_MARKER)
+    if idx != -1:
+        try:
+            ev = json.loads(line[idx + len(_BEDROCK_MARKER):])
+        except (ValueError, TypeError):
+            return None, None
+        if not isinstance(ev, dict):
+            return None, None
+        t = ev.get("t")
+        if t == "death" and server.config.bedrock_script_events:
+            return "death", {
+                "player": str(ev.get("player", "?")),
+                "message": _bedrock_death_message(ev.get("cause"), ev.get("by")),
+                "time": datetime.now().strftime("%H:%M:%S"),
+            }
+        if t == "chat" and server.config.chat_relay:
+            return "chat", {"player": str(ev.get("player", "?")),
+                            "message": str(ev.get("msg", ""))}
+        return None, None
+
     m = RE_BEDROCK_CONNECT.search(line)
     if m:
         name, xuid = m.group(1).strip(), m.group(2).strip()
@@ -380,24 +467,6 @@ def _parse_line_bedrock(line: str, server) -> tuple:
             register_player(server, xuid, name)
         server.player_leave(name)
         return "leave", name
-
-    # Behavior-pack markers (anywhere after the log/[Scripting] prefixes).
-    idx = line.find(_BEDROCK_MARKER)
-    if idx != -1:
-        try:
-            ev = json.loads(line[idx + len(_BEDROCK_MARKER):])
-        except (ValueError, TypeError):
-            return None, None
-        t = ev.get("t")
-        if t == "death" and server.config.bedrock_script_events:
-            return "death", {
-                "player": ev.get("player", "?"),
-                "message": _bedrock_death_message(ev.get("cause"), ev.get("by")),
-                "time": datetime.now().strftime("%H:%M:%S"),
-            }
-        if t == "chat" and server.config.chat_relay:
-            return "chat", {"player": ev.get("player", "?"),
-                            "message": ev.get("msg", "")}
     return None, None
 
 

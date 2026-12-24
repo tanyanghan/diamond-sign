@@ -7,7 +7,10 @@ that session. Command *output* is not captured here — it appears on the
 server's stdout, which the caller tails from console.log.
 
 ``detect()`` finds whichever multiplexer is hosting the server, or returns None
-(the BedrockBackend then refuses to start).
+(the BedrockBackend then refuses to start). With no session named it only ever
+answers when there is exactly ONE session to choose from: what gets typed into
+the target includes ``stop``, Ctrl-C and a shell command line, so "the first
+session listed" is not a guess worth making.
 """
 
 import logging
@@ -74,8 +77,23 @@ class ConsoleMultiplexer:
     # children" is no proof of a running server. Liveness is decided by the
     # backend instead: is_online() + the sentinel echo (base.probe_stopped).
 
+    @property
+    def pin(self) -> str:
+        """A ``mux.session`` value that finds this same target again."""
+        return self.target
+
     def __repr__(self) -> str:
         return f"{type(self).__name__}(target={self.target!r})"
+
+
+class AmbiguousSession(Exception):
+    """No session was named and more than one is live."""
+
+    def __init__(self, kind: str, sessions: list):
+        super().__init__(
+            f"{len(sessions)} {kind} sessions are live ({', '.join(sessions)}) "
+            "and mux.session doesn't say which one hosts the server")
+        self.sessions = sessions
 
 
 def _run(args: list[str]) -> subprocess.CompletedProcess | None:
@@ -110,6 +128,8 @@ class TmuxMux(ConsoleMultiplexer):
             # pointer is shared and unreliable.
             name = session.split(":", 1)[0]
             return cls(session) if name in sessions else None
+        if len(sessions) > 1:
+            raise AmbiguousSession("tmux", sessions)
         return cls(sessions[0])
 
     def _send_line(self, cmd: str) -> None:
@@ -127,6 +147,10 @@ class TmuxMux(ConsoleMultiplexer):
             _run(["tmux", "send-keys", "-t", self.target, "C-c"])
             time.sleep(_SETTLE_SECONDS)
 
+
+# The screen server rebuilds a -X command in a 768-byte buffer (MAXSTR) and
+# drops what doesn't fit ("Remote command too long").
+_SCREEN_MAX_STUFF = 740
 
 # screen -ls lines look like: "\t12345.mc\t(Detached)"
 _RE_SCREEN = re.compile(r'^\s*(\d+\.\S+)', re.MULTILINE)
@@ -157,15 +181,37 @@ class ScreenMux(ConsoleMultiplexer):
                 if e == name or e.split(".", 1)[-1] == name:
                     return cls(e, window)
             return None
+        if len(entries) > 1:
+            raise AmbiguousSession("screen", entries)
         return cls(entries[0])
+
+    @property
+    def pin(self) -> str:
+        # By name, not "pid.name": the pid changes if the session is recreated.
+        return f"{self.target.split('.', 1)[-1]}:{self.window}"
 
     def _send_line(self, cmd: str) -> None:
         # `stuff` injects literal text; the trailing newline submits the line.
         # `-p <window>` selects which window of the session receives it.
         # Serialised + settled so commands can't interleave in the window.
+        #
+        # NOT literal as given, though: the screen server wraps the argument
+        # in double quotes and runs it through its command parser (socket.c
+        # DoCommandMsg -> process.c Parse; read in 4.9.0-5.0.1), where a
+        # backslash starts an escape, ``^X`` is a control character and
+        # ``$NAME`` an environment variable. Unescaped, /say's \uXXXX escapes
+        # only survived by luck, a trailing backslash or caret lost the whole
+        # command, and ``$`` text was expanded. ``"`` is escaped by the server
+        # itself and must be left alone.
+        text = (cmd.replace("\\", "\\\\").replace("^", "\\^")
+                .replace("$", "\\$"))
+        if len(text) + text.count('"') > _SCREEN_MAX_STUFF:
+            logger.warning("mux: command is longer than screen accepts in one "
+                           "-X call (%d bytes); it will probably be dropped",
+                           len(text))
         with _send_lock:
             _run(["screen", "-S", self.target, "-p", self.window,
-                  "-X", "stuff", cmd + "\n"])
+                  "-X", "stuff", text + "\n"])
             time.sleep(_SETTLE_SECONDS)
 
     def interrupt(self) -> None:
@@ -176,14 +222,17 @@ class ScreenMux(ConsoleMultiplexer):
             time.sleep(_SETTLE_SECONDS)
 
 
-def detect(session: str = "") -> ConsoleMultiplexer | None:
+def detect(session: str = "", quiet: bool = False) -> ConsoleMultiplexer | None:
     """Return the multiplexer hosting the server (tmux preferred), or None.
 
-    If ``session`` is given it must match; otherwise the first live session of
-    the first available multiplexer is used.
+    If ``session`` is given it must match. Otherwise a session is used only
+    when it is the ONLY one live in that multiplexer; with several,
+    ``AmbiguousSession`` is raised (it used to be "the first one listed",
+    which could be anything the same user had open). ``quiet`` skips the
+    "Detected ..." log line, for callers that re-check a known target.
     """
     mux = TmuxMux.detect(session) or ScreenMux.detect(session)
-    if mux:
+    if mux and not quiet:
         logger.info("Detected %s session for command injection: %s",
                     mux.name, mux.target)
     return mux

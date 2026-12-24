@@ -1,6 +1,8 @@
 import argparse
 import itertools
 import logging
+import logging.handlers
+import signal
 import sys
 import threading
 import time
@@ -15,7 +17,7 @@ from chat import make_adapters, CommandRouter
 from core.logutil import TagLogAdapter
 from core.state import uuid_by_name
 from core.auth import (
-    AUTH_PATH, auth_lock, load_auth, save_auth, is_admin, is_authorized,
+    AUTH_PATH, AuthError, auth_lock, load_auth, save_auth, is_admin, is_authorized,
     is_moderator, moderated_servers,
 )
 from core.presence import reconcile_online, recover_online_identities
@@ -55,6 +57,33 @@ except ConfigError as e:
 logger = logging.getLogger("diamondsign")
 
 
+_LOG_MAX_BYTES = 20 * 1024 * 1024
+_LOG_ROLLOVERS = 5
+_LOG_KEEP_STARTS = 30
+
+
+def _prune_old_logs(logs_dir: Path, keep: int) -> int:
+    """Delete the bot's own log files from all but the newest ``keep`` starts
+    (``log_<timestamp>.txt`` plus its ``.1``.. rollover pieces). Returns how
+    many files went. Anything else in the directory is left alone."""
+    starts: dict = {}
+    for p in logs_dir.glob("log_*.txt*"):
+        stem = p.name.split(".txt", 1)[0]          # log_YYYYmmdd_HHMMSS
+        rest = p.name[len(stem) + 4:]              # "" or ".N"
+        if len(stem) == 19 and (rest == "" or rest[1:].isdigit()):
+            starts.setdefault(stem, []).append(p)
+    removed = 0
+    # The name sorts by time; the start being set up now isn't on disk yet.
+    for stem in sorted(starts)[:-(keep - 1)] if keep > 1 else sorted(starts):
+        for p in starts[stem]:
+            try:
+                p.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def setup_logging(logs_dir: Path) -> None:
     logs_dir.mkdir(exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -62,8 +91,14 @@ def setup_logging(logs_dir: Path) -> None:
 
     fmt = logging.Formatter("%(asctime)s  %(name)-12s  %(levelname)-8s  %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
 
-    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    # One file per start, as before -- but bounded: a long-running bot rolls
+    # its file over at _LOG_MAX_BYTES (keeping _LOG_ROLLOVERS older pieces),
+    # and files from old starts are pruned. They used to pile up for ever.
+    file_handler = logging.handlers.RotatingFileHandler(
+        log_file, maxBytes=_LOG_MAX_BYTES, backupCount=_LOG_ROLLOVERS,
+        encoding="utf-8")
     file_handler.setFormatter(fmt)
+    pruned = _prune_old_logs(logs_dir, keep=_LOG_KEEP_STARTS)
 
     stream_handler = logging.StreamHandler()
     stream_handler.setFormatter(fmt)
@@ -76,6 +111,9 @@ def setup_logging(logs_dir: Path) -> None:
     telebot_logger.addHandler(file_handler)
 
     logger.info("Logging started — writing to %s", log_file)
+    if pruned:
+        logger.info("Removed %d old log file(s) (keeping the last %d starts)",
+                    pruned, _LOG_KEEP_STARTS)
 
 
 class Bot:
@@ -812,7 +850,13 @@ def main():
     # (shared dict objects, so save_auth(bot.auth_doc) persists in-place
     # mutations). Pass the FULL bot list (not the --only-filtered one) so every
     # configured bot gets a normalized namespace regardless of --only.
-    auth_doc = load_auth(AUTH_PATH, APP_CONFIG.bots)
+    try:
+        auth_doc = load_auth(AUTH_PATH, APP_CONFIG.bots)
+    except AuthError as e:
+        # Never start on an auth file that can't be trusted: with no admin on
+        # record, the next person to message the bot would become one.
+        logger.error("%s", e)
+        sys.exit(f"Not starting: {e}")
 
     # Disks and backup-name clashes, from EVERY configured server (another
     # process may run the other bots on the same disk) -- before any server
@@ -864,11 +908,22 @@ def main():
 
     logger.info("Diamond Sign running: %d bot(s), %d server(s)",
                 len(bots), sum(len(b.servers) for b in bots))
+    # `systemctl stop`, `kill`, a container stopping: all SIGTERM, which by
+    # default ends the process on the spot -- _shutdown never ran, and open
+    # play sessions were left unflushed. Turn it into the same exit Ctrl-C
+    # takes.
+    def _on_sigterm(signum, frame):
+        raise KeyboardInterrupt
+
+    try:
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError, AttributeError):
+        pass  # not the main thread / not supported here
     try:
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        pass
+        logger.info("Stopping (interrupt or SIGTERM)")
     finally:
         _shutdown(bots)
 
