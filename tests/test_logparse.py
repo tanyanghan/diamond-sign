@@ -94,6 +94,25 @@ def test_deaths_both_versions():
                                "time": "20:49:39"}), f"{ver}: death is parsed")
 
 
+def test_join_after_rename():
+    print("first join after a username change")
+    for ver, sys_chat in PREFIX.items():
+        srv = StubServer()
+        logparse.parse_line(
+            f"[14:26:50] [User Authenticator #0/INFO]: UUID of player "
+            f"Ifailstuff is {UUID}", srv)
+        ev = logparse.parse_line(
+            f"[14:26:50] [Server thread/INFO]: {sys_chat}Ifailstuff (formerly "
+            "known as SebastianYong) joined the game", srv)
+        check(ev == ("join", "Ifailstuff"), f"{ver}: join under the new name")
+        check(srv.online == {"Ifailstuff"}, f"{ver}: marked online")
+        ev = logparse.parse_line(
+            f"[14:43:26] [Server thread/INFO]: {sys_chat}Ifailstuff left the "
+            "game", srv)
+        check(ev == ("leave", "Ifailstuff") and not srv.online,
+              f"{ver}: leave matches the join")
+
+
 def test_chat_and_non_events():
     print("chat and non-events")
     ev = logparse.parse_line(

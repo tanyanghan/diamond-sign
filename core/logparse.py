@@ -23,7 +23,10 @@ from utils.config import EDITION_BEDROCK
 #
 # Optional, so both shapes parse. Player chat and the UUID line are unchanged.
 _SYS = r'(?:System chat: )?'
-RE_JOIN = re.compile(r'^\[[\d:]+\] \[Server thread/INFO\]: ' + _SYS + r'(\w+) joined the game')
+# The first login after a username change is worded differently:
+#   Steve2 (formerly known as Steve) joined the game
+RE_JOIN = re.compile(r'^\[[\d:]+\] \[Server thread/INFO\]: ' + _SYS
+                     + r'(\w+)(?: \(formerly known as [^)]*\))? joined the game')
 RE_LEAVE = re.compile(r'^\[[\d:]+\] \[Server thread/INFO\]: ' + _SYS + r'(\w+) left the game')
 RE_UUID = re.compile(r'^\[[\d:]+\] \[User Authenticator #\d+/INFO\]: UUID of player (\w+) is ([0-9a-f-]+)')
 RE_ACHIEVEMENT = re.compile(
