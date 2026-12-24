@@ -56,6 +56,8 @@ class StubServer:
         self.log = SimpleNamespace(info=lambda *a, **k: None,
                                    warning=lambda *a, **k: None)
         self.pending_uuids = {}
+        self.pending_renames = {}
+        self.names = {}
         self.online = set()
         self.registered = {}
         self.versions = []

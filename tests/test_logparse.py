@@ -28,6 +28,8 @@ class StubServer:
     def __init__(self, chat_relay=True):
         self.config = SimpleNamespace(edition="java", chat_relay=chat_relay)
         self.pending_uuids = {}
+        self.pending_renames = {}
+        self.names = {}
         self.online = set()
         self.registered = {}
 
@@ -106,11 +108,56 @@ def test_join_after_rename():
             "known as SebastianYong) joined the game", srv)
         check(ev == ("join", "Ifailstuff"), f"{ver}: join under the new name")
         check(srv.online == {"Ifailstuff"}, f"{ver}: marked online")
+        check(srv.pending_renames == {"Ifailstuff": "SebastianYong"},
+              f"{ver}: the old name is kept for the announcement")
         ev = logparse.parse_line(
             f"[14:43:26] [Server thread/INFO]: {sys_chat}Ifailstuff left the "
             "game", srv)
         check(ev == ("leave", "Ifailstuff") and not srv.online,
               f"{ver}: leave matches the join")
+
+
+def test_rename_is_announced():
+    print("the join announcement carries the old name")
+    from core.notifications import make_notify_callback
+    said = []
+    bot = SimpleNamespace(announce=lambda server, msg: said.append(msg) or 1)
+    nop = lambda *a, **k: None
+
+    def server(edition):
+        srv = StubServer()
+        srv.config.edition = edition
+        srv.get_online_players = lambda: sorted(srv.online)
+        srv.backend = SimpleNamespace(record_player_session=nop,
+                                      register_name=nop)
+        srv.note_active_xuid = srv.start_incremental_cycle = nop
+        srv.stop_incremental_cycle = nop
+        srv.log = SimpleNamespace(info=nop)
+        return srv
+
+    def play(srv, line):
+        make_notify_callback(bot, srv)(*logparse.parse_line(line, srv))
+        return said[-1].splitlines()[0]
+
+    srv = server("java")
+    pre = "[14:26:50] [Server thread/INFO]: System chat: "
+    check(play(srv, pre + "Ifailstuff (formerly known as SebastianYong) "
+               "joined the game")
+          == "Ifailstuff (formerly known as SebastianYong) joined the game",
+          "Java: rename announced")
+    check(play(srv, pre + "Ifailstuff left the game")
+          == "Ifailstuff left the game", "Java: leave is plain")
+    check(play(srv, pre + "Ifailstuff joined the game")
+          == "Ifailstuff joined the game", "Java: next join is plain")
+
+    srv = server("bedrock")
+    srv.names = {"42": "OldTag"}
+    line = "[2026-12-24 14:26:50:000 INFO] Player connected: New Tag, xuid: 42"
+    check(play(srv, line) == "New Tag (formerly known as OldTag) joined the game",
+          "Bedrock: rename announced")
+    srv.names = {"42": "New Tag"}
+    check(play(srv, line) == "New Tag joined the game",
+          "Bedrock: next join is plain")
 
 
 def test_chat_and_non_events():

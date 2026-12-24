@@ -74,6 +74,9 @@ def make_notify_callback(bot, server):
             return
 
         name = payload
+        # Taken before the cooldown gate, so it can't linger for a later join.
+        former = (server.pending_renames.pop(name, None)
+                  if event_type == "join" else None)
         # Online-time accumulation (Bedrock; no-op on Java). Done before the
         # cooldown gate so a quick rejoin still records the session boundary.
         pid = uuid_by_name(name, server.names)
@@ -97,7 +100,8 @@ def make_notify_callback(bot, server):
 
         verb = "joined the game" if event_type == "join" else "left the game"
         status = "online" if event_type == "join" else "offline"
-        sent = _send_to_chats(f"{name} {verb}\nPlayers online: {count} ({names_str})")
+        who = f"{name} (formerly known as {former})" if former else name
+        sent = _send_to_chats(f"{who} {verb}\nPlayers online: {count} ({names_str})")
         server.log.info("Notification: player %s %s — sent to %d chat(s)",
                         name, status, sent)
 

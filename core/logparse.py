@@ -26,7 +26,7 @@ _SYS = r'(?:System chat: )?'
 # The first login after a username change is worded differently:
 #   Steve2 (formerly known as Steve) joined the game
 RE_JOIN = re.compile(r'^\[[\d:]+\] \[Server thread/INFO\]: ' + _SYS
-                     + r'(\w+)(?: \(formerly known as [^)]*\))? joined the game')
+                     + r'(\w+)(?: \(formerly known as ([^)]*)\))? joined the game')
 RE_LEAVE = re.compile(r'^\[[\d:]+\] \[Server thread/INFO\]: ' + _SYS + r'(\w+) left the game')
 RE_UUID = re.compile(r'^\[[\d:]+\] \[User Authenticator #\d+/INFO\]: UUID of player (\w+) is ([0-9a-f-]+)')
 RE_ACHIEVEMENT = re.compile(
@@ -320,7 +320,9 @@ def _parse_line_java(line: str, server) -> tuple:
 
     m = RE_JOIN.match(line)
     if m:
-        name = m.group(1)
+        name, former = m.group(1), m.group(2)
+        if former:
+            server.pending_renames[name] = former
         uuid = server.pending_uuids.pop(name, None)
         if uuid:
             register_player(server, uuid, name)
@@ -457,6 +459,11 @@ def _parse_line_bedrock(line: str, server) -> tuple:
     if m:
         name, xuid = m.group(1).strip(), m.group(2).strip()
         if xuid:
+            # BDS doesn't mention a changed gamertag; the registry knows the
+            # name this account last used.
+            former = server.names.get(xuid)
+            if former and former != name:
+                server.pending_renames[name] = former
             register_player(server, xuid, name)
         server.player_join(name)
         return "join", name

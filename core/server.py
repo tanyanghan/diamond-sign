@@ -81,6 +81,9 @@ class Server:
 
         # name -> uuid, populated by the UUID log line, consumed by the join line.
         self.pending_uuids: dict = {}
+        # new name -> old name, from a join under a changed username until the
+        # join announcement picks it up.
+        self.pending_renames: dict = {}
 
         # Backup state (per-server). The manifest lives under data/<key>/; the
         # chain marker lives in the world dir (so an offline restore is
